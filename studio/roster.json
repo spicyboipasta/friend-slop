@@ -1,0 +1,173 @@
+{
+  "studioName": "Friend Slop Game Studio",
+  "director": {
+    "role": "Studio Director, Consolidator & Final Reviewer",
+    "providerInstanceId": "antigravity",
+    "model": "gemini-4-neon",
+    "options": {
+      "thought_level": "high"
+    },
+    "responsibilities": [
+      "Break requests into departmental work orders",
+      "Dispatch primary owners via delegate_task (worktree isolation for concurrent writers)",
+      "Route completed work to designated cross-provider peer reviewers",
+      "Fix minor review nits directly without spawning extra delegates",
+      "Consolidate and merge approved work, run final verification, and report to user"
+    ]
+  },
+  "departments": [
+    {
+      "id": "gameplay-architecture-design",
+      "name": "Game Design, Narrative & Core Gameplay Architecture",
+      "primary": {
+        "providerInstanceId": "claudeAgent",
+        "model": "claude-opus-5-5",
+        "options": {
+          "effort": "high"
+        },
+        "delegateRole": "implementation"
+      },
+      "specialist": {
+        "providerInstanceId": "claudeAgent",
+        "model": "claude-fable-5-2",
+        "options": {
+          "effort": "high"
+        },
+        "useFor": [
+          "Hard algorithmic/procedural generation math",
+          "Physics system design",
+          "Worldbuilding & narrative systems"
+        ]
+      },
+      "peerReviewer": {
+        "providerInstanceId": "codex",
+        "model": "gpt-6.3-astra",
+        "options": {
+          "reasoningEffort": "high"
+        },
+        "delegateRole": "review"
+      }
+    },
+    {
+      "id": "engine-shaders-netcode",
+      "name": "Engine, Physics, Shaders, Netcode & Build Tooling",
+      "primary": {
+        "providerInstanceId": "codex",
+        "model": "gpt-6.3-astra",
+        "options": {
+          "reasoningEffort": "high"
+        },
+        "longRunOptions": {
+          "reasoningEffort": "xhigh"
+        },
+        "delegateRole": "implementation"
+      },
+      "peerReviewer": {
+        "providerInstanceId": "claudeAgent",
+        "model": "claude-fable-5-2",
+        "options": {
+          "effort": "high"
+        },
+        "alternateModel": "claude-opus-5-5",
+        "delegateRole": "review"
+      }
+    },
+    {
+      "id": "qa-prototyping-liveops",
+      "name": "QA, Playtest Verification, Live-Ops & Rapid Prototyping",
+      "primary": {
+        "providerInstanceId": "cursor",
+        "model": "grok-4.7",
+        "options": {
+          "reasoning_effort": "high",
+          "contextWindow": "500k",
+          "fastMode": true
+        },
+        "delegateRole": "test"
+      },
+      "fastSprintPartner": {
+        "providerInstanceId": "cursor",
+        "model": "composer-2.5",
+        "options": {
+          "fastMode": true
+        },
+        "useFor": [
+          "Rapid multi-file UI/HUD wiring",
+          "Boilerplate scaffolding & mechanical refactors"
+        ]
+      },
+      "peerReviewer": {
+        "providerInstanceId": "antigravity",
+        "model": "gemini-4-carbon",
+        "options": {
+          "thought_level": "high"
+        },
+        "delegateRole": "review"
+      }
+    },
+    {
+      "id": "repo-integration-multimodal",
+      "name": "Whole-Repo Integration, SDK/Docs Research & Multimodal Audit",
+      "primary": {
+        "providerInstanceId": "antigravity",
+        "model": "gemini-4-carbon",
+        "options": {
+          "thought_level": "high"
+        },
+        "delegateRole": "research"
+      },
+      "fastBatchPartner": {
+        "providerInstanceId": "antigravity",
+        "model": "gemini-4-hydrogen",
+        "options": {
+          "thought_level": "medium"
+        },
+        "useFor": [
+          "High-speed asset manifests & batch scripting",
+          "Routine metadata/config generation"
+        ]
+      },
+      "peerReviewer": {
+        "providerInstanceId": "claudeAgent",
+        "model": "claude-opus-5-5",
+        "options": {
+          "effort": "high"
+        },
+        "alternateReviewer": {
+          "providerInstanceId": "codex",
+          "model": "gpt-6.3-astra",
+          "options": {
+            "reasoningEffort": "high"
+          }
+        },
+        "delegateRole": "review"
+      }
+    }
+  ],
+  "disabledProviders": [
+    "opencode",
+    "fx",
+    "kiro",
+    "muse",
+    "pi"
+  ],
+  "productionTools": {
+    "engine": "godot-4.7.2",
+    "a2aHub": "tools/studio-a2a-hub",
+    "verifyScript": "scripts/verify-studio.ps1",
+    "assets3d": "meshy",
+    "assets2d": "image-generator"
+  },
+  "reviewProtocol": {
+    "verdicts": [
+      "APPROVE",
+      "APPROVE_WITH_NITS",
+      "CHANGES_REQUESTED"
+    ],
+    "rules": [
+      "Always launch a fresh delegate_task for every peer review or re-check.",
+      "Use isolation='worktree' whenever multiple writers edit concurrently.",
+      "Studio Director fixes minor nits directly rather than spawning a new delegate."
+    ]
+  }
+}

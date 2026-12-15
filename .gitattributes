@@ -1,0 +1,102 @@
+# ==============================================================================
+# Friend Slop Game Studio — Root .gitattributes
+# Normalize text to LF across platforms, preserve CRLF for Windows PowerShell,
+# and mark Godot text formats + binary game assets explicitly.
+# ==============================================================================
+
+# Default: auto-detect text files and normalize to LF in repository
+* text=auto eol=lf
+
+# ------------------------------------------------------------------------------
+# Scripts (Windows PowerShell & Batch use CRLF; POSIX Shell uses LF)
+# ------------------------------------------------------------------------------
+*.ps1 text eol=crlf diff
+*.psm1 text eol=crlf diff
+*.psd1 text eol=crlf diff
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh text eol=lf diff
+
+# ------------------------------------------------------------------------------
+# Godot 4 Text Formats & Diff Markers
+# ------------------------------------------------------------------------------
+*.gd text eol=lf diff=python
+*.tscn text eol=lf diff
+*.tres text eol=lf diff
+*.godot text eol=lf diff
+*.gdshader text eol=lf diff=cpp
+*.gdshaderinc text eol=lf diff=cpp
+*.import text eol=lf diff
+*.uid text eol=lf diff
+*.cfg text eol=lf diff
+
+# ------------------------------------------------------------------------------
+# Studio Configs, Documentation & Cloudflare Worker Source
+# ------------------------------------------------------------------------------
+*.json text eol=lf diff
+*.jsonc text eol=lf diff
+*.md text eol=lf diff=markdown
+*.toml text eol=lf diff
+*.yaml text eol=lf diff
+*.yml text eol=lf diff
+*.js text eol=lf diff
+*.mjs text eol=lf diff
+*.cjs text eol=lf diff
+*.ts text eol=lf diff
+*.svg text eol=lf diff
+
+# ------------------------------------------------------------------------------
+# Binary Assets — Images & Textures
+# ------------------------------------------------------------------------------
+*.png binary
+*.webp binary
+*.jpg binary
+*.jpeg binary
+*.bmp binary
+*.tga binary
+*.exr binary
+*.hdr binary
+*.ktx binary
+*.dds binary
+*.ico binary
+*.psd binary
+
+# ------------------------------------------------------------------------------
+# Binary Assets — Godot Binary Resources, Video & Native Libraries
+# ------------------------------------------------------------------------------
+*.res binary
+*.scn binary
+*.mp4 binary
+*.ogv binary
+*.dll binary
+*.so binary
+*.dylib binary
+
+# ------------------------------------------------------------------------------
+# Binary Assets — 3D Models & Scenes
+# (.gltf marked binary alongside .glb to prevent noisy diffs and EOL mutation
+# on large generated mesh/animation payloads and embedded base64 buffers)
+# ------------------------------------------------------------------------------
+*.glb binary
+*.gltf binary
+*.fbx binary
+*.blend binary
+*.dae binary
+
+# ------------------------------------------------------------------------------
+# Binary Assets — Audio
+# ------------------------------------------------------------------------------
+*.wav binary
+*.ogg binary
+*.mp3 binary
+*.flac binary
+
+# ------------------------------------------------------------------------------
+# Binary Assets — Fonts & Archives
+# ------------------------------------------------------------------------------
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.pck binary
+*.zip binary

@@ -1,0 +1,10 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scripts/ui/lobby_ui.gd" id="1_lobby"]
+
+[node name="Main" type="Node"]
+
+[node name="World" type="Node3D" parent="."]
+
+[node name="LobbyUI" type="CanvasLayer" parent="."]
+script = ExtResource("1_lobby")

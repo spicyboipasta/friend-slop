@@ -1,0 +1,21 @@
+name = "studio-a2a-hub"
+main = "src/worker.js"
+compatibility_date = "2026-01-15"
+compatibility_flags = ["nodejs_compat"]
+
+[[durable_objects.bindings]]
+name = "STUDIO_HUB"
+class_name = "StudioHubDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["StudioHubDO"]
+
+# Use wrangler secret put for STUDIO_API_TOKEN (required),
+# DISCORD_WEBHOOK_URL and DISCORD_CHANNEL_WEBHOOKS_JSON (optional).
+# Never store webhook credentials in [vars].
+[vars]
+ALLOW_INSECURE_LOCAL = "false"
+
+[observability]
+enabled = true

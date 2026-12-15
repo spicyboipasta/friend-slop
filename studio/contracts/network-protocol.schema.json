@@ -1,0 +1,451 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:friend-slop:contract:network-protocol:1.0.0",
+  "title": "Friend Slop network protocol",
+  "description": "Logical shape of every multiplayer message. Godot sends these as typed RPC arguments or MultiplayerSynchronizer properties, not as JSON text; names, types, ranges and direction here are binding. Conventions: snake_case; metres, seconds, kilograms, radians; vectors are arrays in x,y,z(,w) order; 0 means 'none' for peer and prop ids; enums travel as ints in the order listed here, so only ever append values. 'C->S' messages are requests: the server takes the sender from multiplayer.get_remote_sender_id(), never from the payload.",
+  "type": "object",
+  "required": ["v", "type", "payload"],
+  "properties": {
+    "v": {
+      "const": 1,
+      "description": "Contract MAJOR version."
+    },
+    "type": {
+      "enum": [
+        "register_peer",
+        "set_ready",
+        "session_request",
+        "session_state",
+        "player_input",
+        "player_state",
+        "player_bonk",
+        "grab_request",
+        "release_request",
+        "grab_denied",
+        "prop_ownership",
+        "prop_snapshot",
+        "voice_state",
+        "voice_signal"
+      ]
+    },
+    "payload": { "type": "object" }
+  },
+  "unevaluatedProperties": false,
+  "oneOf": [
+    { "properties": { "type": { "const": "register_peer" }, "payload": { "$ref": "#/$defs/registerPeer" } } },
+    { "properties": { "type": { "const": "set_ready" }, "payload": { "$ref": "#/$defs/setReady" } } },
+    { "properties": { "type": { "const": "session_request" }, "payload": { "$ref": "#/$defs/sessionRequest" } } },
+    { "properties": { "type": { "const": "session_state" }, "payload": { "$ref": "#/$defs/sessionState" } } },
+    { "properties": { "type": { "const": "player_input" }, "payload": { "$ref": "#/$defs/playerInput" } } },
+    { "properties": { "type": { "const": "player_state" }, "payload": { "$ref": "#/$defs/playerState" } } },
+    { "properties": { "type": { "const": "player_bonk" }, "payload": { "$ref": "#/$defs/playerBonk" } } },
+    { "properties": { "type": { "const": "grab_request" }, "payload": { "$ref": "#/$defs/grabRequest" } } },
+    { "properties": { "type": { "const": "release_request" }, "payload": { "$ref": "#/$defs/releaseRequest" } } },
+    { "properties": { "type": { "const": "grab_denied" }, "payload": { "$ref": "#/$defs/grabDenied" } } },
+    { "properties": { "type": { "const": "prop_ownership" }, "payload": { "$ref": "#/$defs/propOwnership" } } },
+    { "properties": { "type": { "const": "prop_snapshot" }, "payload": { "$ref": "#/$defs/propSnapshot" } } },
+    { "properties": { "type": { "const": "voice_state" }, "payload": { "$ref": "#/$defs/voiceState" } } },
+    { "properties": { "type": { "const": "voice_signal" }, "payload": { "$ref": "#/$defs/voiceSignal" } } }
+  ],
+  "$defs": {
+    "peerId": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "Godot multiplayer peer id. 1 is always the server."
+    },
+    "peerIdOrNone": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "propId": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "Assigned by the server at spawn. Scoped by session_state.run_id and never reused within a run."
+    },
+    "propIdOrNone": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "counter": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Increases monotonically from 0."
+    },
+    "vec2": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "vec3": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "quat": {
+      "type": "array",
+      "items": { "type": "number", "minimum": -1, "maximum": 1 },
+      "minItems": 4,
+      "maxItems": 4,
+      "description": "Normalised quaternion, x,y,z,w."
+    },
+    "pitch": {
+      "type": "number",
+      "minimum": -1.5708,
+      "maximum": 1.5708
+    },
+    "playerName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 24
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+    },
+    "sessionPhase": {
+      "enum": ["LOBBY", "IN_RUN", "SUMMARY"],
+      "description": "Legal transitions: LOBBY->IN_RUN->SUMMARY->LOBBY. An aborted run also passes through SUMMARY."
+    },
+
+    "peerMeta": {
+      "type": "object",
+      "description": "One roster entry. A dedicated server (peer 1 with no player) is not listed.",
+      "required": ["peer_id", "name", "ready"],
+      "properties": {
+        "peer_id": { "$ref": "#/$defs/peerId" },
+        "name": { "$ref": "#/$defs/playerName" },
+        "ready": { "type": "boolean" },
+        "color_index": { "type": "integer", "minimum": 0, "maximum": 15 },
+        "ping_ms": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+
+    "registerPeer": {
+      "type": "object",
+      "description": "C->S, reliable, once after connecting. The server disconnects the peer if the MAJOR of protocol_version differs from its own.",
+      "required": ["name", "protocol_version"],
+      "properties": {
+        "name": { "$ref": "#/$defs/playerName" },
+        "protocol_version": { "$ref": "#/$defs/semver" },
+        "color_index": { "type": "integer", "minimum": 0, "maximum": 15 }
+      },
+      "additionalProperties": false
+    },
+    "setReady": {
+      "type": "object",
+      "description": "C->S, reliable. Ignored outside LOBBY.",
+      "required": ["ready"],
+      "properties": {
+        "ready": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "sessionRequest": {
+      "type": "object",
+      "description": "C->S, reliable. Honoured only from leader_peer_id.",
+      "required": ["action"],
+      "properties": {
+        "action": { "enum": ["START_RUN", "ABORT_RUN", "RETURN_TO_LOBBY"] }
+      },
+      "additionalProperties": false
+    },
+    "sessionState": {
+      "type": "object",
+      "description": "S->C, reliable. Full state, sent to everyone on any change and to each peer on join. Full rather than delta, so applying it is idempotent.",
+      "required": ["phase", "run_id", "leader_peer_id", "peers", "quota_target", "current_score"],
+      "properties": {
+        "phase": { "$ref": "#/$defs/sessionPhase" },
+        "run_id": {
+          "$ref": "#/$defs/counter",
+          "description": "Monotonic server-issued run id (0 in LOBBY before first run). Guards run-scoped prop requests against cross-run prop_id reuse."
+        },
+        "leader_peer_id": {
+          "$ref": "#/$defs/peerIdOrNone",
+          "description": "Peer allowed to send session_request. 1 on a listen server; the longest-connected player on a dedicated server; 0 when nobody is connected."
+        },
+        "peers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/peerMeta" },
+          "maxItems": 8
+        },
+        "quota_target": { "type": "integer", "minimum": 0 },
+        "current_score": { "type": "integer", "minimum": 0 },
+        "run_seed": {
+          "type": "integer",
+          "description": "Level generation seed. Present in IN_RUN and SUMMARY when the level is procedural."
+        }
+      },
+      "additionalProperties": false
+    },
+
+    "playerInput": {
+      "type": "object",
+      "description": "C->S, unreliable_ordered (Synchronizer Always) from the owning client. Carries seq for deduplication and jump_press_count so brief taps survive lost samples; grabs/throws are reliable RPCs.",
+      "required": ["seq", "move", "yaw", "pitch", "jump", "jump_press_count", "sprint"],
+      "properties": {
+        "seq": { "$ref": "#/$defs/counter" },
+        "move": {
+          "$ref": "#/$defs/vec2",
+          "description": "Local-space strafe,forward. The server clamps its length to 1."
+        },
+        "yaw": { "type": "number" },
+        "pitch": { "$ref": "#/$defs/pitch" },
+        "jump": { "type": "boolean" },
+        "jump_press_count": {
+          "$ref": "#/$defs/counter",
+          "description": "Incremented on each jump press so unreliable sampling never drops a tap."
+        },
+        "sprint": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "playerState": {
+      "type": "object",
+      "description": "S->C, unreliable_ordered, at snapshot rate.",
+      "required": ["peer_id", "tick", "last_input_seq", "position", "velocity", "yaw", "pitch", "locomotion", "held_prop_id"],
+      "properties": {
+        "peer_id": { "$ref": "#/$defs/peerId" },
+        "tick": { "$ref": "#/$defs/counter" },
+        "last_input_seq": {
+          "$ref": "#/$defs/counter",
+          "description": "Newest player_input.seq already simulated. The owning client reconciles its prediction from here."
+        },
+        "position": { "$ref": "#/$defs/vec3" },
+        "velocity": { "$ref": "#/$defs/vec3" },
+        "yaw": { "type": "number" },
+        "pitch": { "$ref": "#/$defs/pitch" },
+        "locomotion": { "enum": ["GROUNDED", "AIRBORNE", "STUNNED"] },
+        "held_prop_id": {
+          "$ref": "#/$defs/propIdOrNone",
+          "description": "For animation only. prop_ownership is the source of truth for who holds what."
+        }
+      },
+      "additionalProperties": false
+    },
+    "playerBonk": {
+      "type": "object",
+      "description": "S->C, reliable. Starts stun and the cosmetic ragdoll. The server has already applied the impulse.",
+      "required": ["peer_id", "impulse", "stun_seconds", "source"],
+      "properties": {
+        "peer_id": { "$ref": "#/$defs/peerId" },
+        "impulse": { "$ref": "#/$defs/vec3" },
+        "stun_seconds": { "type": "number", "minimum": 0, "maximum": 5 },
+        "source": { "enum": ["PROP", "PLAYER", "ENVIRONMENT"] },
+        "instigator_peer_id": {
+          "$ref": "#/$defs/peerIdOrNone",
+          "description": "Who to blame on the summary screen. 0 when nobody."
+        }
+      },
+      "additionalProperties": false
+    },
+
+    "grabRequest": {
+      "type": "object",
+      "description": "C->S, reliable. Answered by prop_ownership (success, to everyone) or grab_denied (to the sender).",
+      "required": ["run_id", "prop_id", "expected_ownership_epoch"],
+      "properties": {
+        "run_id": { "$ref": "#/$defs/counter" },
+        "prop_id": { "$ref": "#/$defs/propId" },
+        "expected_ownership_epoch": {
+          "$ref": "#/$defs/counter",
+          "description": "Epoch currently observed by the requester. Prevents simultaneous grabs on stealable props from turning the second request into a steal."
+        }
+      },
+      "additionalProperties": false
+    },
+    "releaseRequest": {
+      "type": "object",
+      "description": "C->S, reliable. Carries intent only; the server derives the impulse. charge 0 is a drop, above 0 is a throw.",
+      "required": ["run_id", "prop_id", "ownership_epoch", "direction", "charge"],
+      "properties": {
+        "run_id": { "$ref": "#/$defs/counter" },
+        "prop_id": { "$ref": "#/$defs/propId" },
+        "ownership_epoch": {
+          "$ref": "#/$defs/counter",
+          "description": "Epoch the client believes it holds under. The server ignores the request if it is stale."
+        },
+        "direction": {
+          "$ref": "#/$defs/vec3",
+          "description": "World-space aim. The server normalises it."
+        },
+        "charge": { "type": "number", "minimum": 0, "maximum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "grabDenied": {
+      "type": "object",
+      "description": "S->C, reliable, to the requesting peer only. The client rolls back its predicted grab.",
+      "required": ["prop_id", "reason"],
+      "properties": {
+        "prop_id": { "$ref": "#/$defs/propId" },
+        "reason": { "enum": ["ALREADY_HELD", "OUT_OF_RANGE", "HANDS_FULL", "STUNNED", "NO_SUCH_PROP", "WRONG_PHASE", "STALE_EPOCH", "WRONG_RUN"] }
+      },
+      "additionalProperties": false
+    },
+    "propOwnership": {
+      "type": "object",
+      "description": "S->C, reliable. Transfers the logical holder. Physics authority never moves: the server simulates every prop, held or free.",
+      "required": ["run_id", "prop_id", "ownership_epoch", "holder_peer_id", "reason"],
+      "properties": {
+        "run_id": { "$ref": "#/$defs/counter" },
+        "prop_id": { "$ref": "#/$defs/propId" },
+        "ownership_epoch": {
+          "$ref": "#/$defs/counter",
+          "description": "Incremented by the server on every holder change. Receivers drop messages whose epoch is older than the one they have."
+        },
+        "holder_peer_id": { "$ref": "#/$defs/peerIdOrNone" },
+        "reason": {
+          "enum": ["GRABBED", "STOLEN", "DROPPED", "THROWN", "TETHER_BROKEN", "HOLDER_STUNNED", "HOLDER_LEFT"]
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "reason": { "enum": ["GRABBED", "STOLEN"] } }, "required": ["reason"] },
+          "then": { "properties": { "holder_peer_id": { "minimum": 1 } } }
+        },
+        {
+          "if": { "properties": { "reason": { "enum": ["DROPPED", "THROWN", "TETHER_BROKEN", "HOLDER_STUNNED", "HOLDER_LEFT"] } }, "required": ["reason"] },
+          "then": { "properties": { "holder_peer_id": { "const": 0 } } }
+        }
+      ]
+    },
+    "propSnapshot": {
+      "type": "object",
+      "description": "S->C, unreliable_ordered at snapshot rate for awake props; the final resting snapshot (sleeping=true) is delivered reliably while continuous replication pauses until wake. Receivers ignore packets with tick <= last applied tick.",
+      "required": ["run_id", "tick", "props"],
+      "properties": {
+        "run_id": { "$ref": "#/$defs/counter" },
+        "tick": { "$ref": "#/$defs/counter" },
+        "props": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/propState" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "propState": {
+      "type": "object",
+      "required": ["prop_id", "position", "rotation", "linear_velocity", "angular_velocity", "sleeping"],
+      "properties": {
+        "prop_id": { "$ref": "#/$defs/propId" },
+        "position": { "$ref": "#/$defs/vec3" },
+        "rotation": { "$ref": "#/$defs/quat" },
+        "linear_velocity": { "$ref": "#/$defs/vec3" },
+        "angular_velocity": { "$ref": "#/$defs/vec3" },
+        "sleeping": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+
+    "voiceState": {
+      "type": "object",
+      "description": "Reliable. C->S when the local state changes; the server stamps peer_id from the sender and relays it to everyone. Audio frames are binary and are not described here.",
+      "required": ["peer_id", "talking", "muted", "radio_channel", "transport"],
+      "properties": {
+        "peer_id": { "$ref": "#/$defs/peerId" },
+        "talking": { "type": "boolean" },
+        "muted": { "type": "boolean" },
+        "radio_channel": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8,
+          "description": "0 is proximity only. Otherwise peers on the same channel also hear this voice through the radio bus."
+        },
+        "transport": { "enum": ["ENET_RELAY", "WEBRTC_MESH"] }
+      },
+      "additionalProperties": false
+    },
+    "voiceSignal": {
+      "type": "object",
+      "description": "WebRTC negotiation for transport WEBRTC_MESH. Reliable. C->S, then the server overwrites from_peer_id with the real sender and forwards to to_peer_id only. The lower peer id of a pair sends the OFFER.",
+      "required": ["from_peer_id", "to_peer_id", "kind"],
+      "properties": {
+        "from_peer_id": { "$ref": "#/$defs/peerId" },
+        "to_peer_id": { "$ref": "#/$defs/peerId" },
+        "kind": { "enum": ["OFFER", "ANSWER", "ICE_CANDIDATE", "BYE"] },
+        "sdp": { "type": "string", "minLength": 1, "maxLength": 16384 },
+        "ice": {
+          "type": "object",
+          "description": "Arguments of WebRTCPeerConnection.add_ice_candidate().",
+          "required": ["media", "index", "name"],
+          "properties": {
+            "media": { "type": "string", "maxLength": 256 },
+            "index": { "type": "integer", "minimum": 0 },
+            "name": { "type": "string", "maxLength": 1024 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "enum": ["OFFER", "ANSWER"] } }, "required": ["kind"] },
+          "then": { "required": ["sdp"] },
+          "else": { "properties": { "sdp": false } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "ICE_CANDIDATE" } }, "required": ["kind"] },
+          "then": { "required": ["ice"] },
+          "else": { "properties": { "ice": false } }
+        }
+      ]
+    }
+  },
+  "examples": [
+    { "v": 1, "type": "register_peer", "payload": { "name": "Grub", "protocol_version": "1.0.0", "color_index": 3 } },
+    { "v": 1, "type": "set_ready", "payload": { "ready": true } },
+    { "v": 1, "type": "session_request", "payload": { "action": "START_RUN" } },
+    {
+      "v": 1,
+      "type": "session_state",
+      "payload": {
+        "phase": "IN_RUN",
+        "run_id": 1,
+        "leader_peer_id": 1,
+        "peers": [
+          { "peer_id": 1, "name": "Grub", "ready": true },
+          { "peer_id": 1840223, "name": "Moss", "ready": true, "ping_ms": 42 }
+        ],
+        "quota_target": 500,
+        "current_score": 120
+      }
+    },
+    { "v": 1, "type": "player_input", "payload": { "seq": 812, "move": [0, 1], "yaw": 1.57, "pitch": -0.2, "jump": false, "jump_press_count": 3, "sprint": true } },
+    {
+      "v": 1,
+      "type": "player_state",
+      "payload": {
+        "peer_id": 1840223, "tick": 4410, "last_input_seq": 810,
+        "position": [1.5, 0, -3.25], "velocity": [0, 0, -6], "yaw": 1.57, "pitch": -0.2,
+        "locomotion": "GROUNDED", "held_prop_id": 17
+      }
+    },
+    { "v": 1, "type": "player_bonk", "payload": { "peer_id": 1, "impulse": [4, 3, 0], "stun_seconds": 1.2, "source": "PROP", "instigator_peer_id": 1840223 } },
+    { "v": 1, "type": "grab_request", "payload": { "run_id": 1, "prop_id": 17, "expected_ownership_epoch": 4 } },
+    { "v": 1, "type": "release_request", "payload": { "run_id": 1, "prop_id": 17, "ownership_epoch": 5, "direction": [0, 0.3, -1], "charge": 0.8 } },
+    { "v": 1, "type": "grab_denied", "payload": { "prop_id": 17, "reason": "ALREADY_HELD" } },
+    { "v": 1, "type": "prop_ownership", "payload": { "run_id": 1, "prop_id": 17, "ownership_epoch": 6, "holder_peer_id": 0, "reason": "THROWN" } },
+    {
+      "v": 1,
+      "type": "prop_snapshot",
+      "payload": {
+        "run_id": 1,
+        "tick": 4412,
+        "props": [
+          { "prop_id": 17, "position": [2, 1.4, -5], "rotation": [0, 0, 0, 1], "linear_velocity": [0, 2, -9], "angular_velocity": [3, 0, 0], "sleeping": false }
+        ]
+      }
+    },
+    { "v": 1, "type": "voice_state", "payload": { "peer_id": 1840223, "talking": true, "muted": false, "radio_channel": 0, "transport": "ENET_RELAY" } },
+    { "v": 1, "type": "voice_signal", "payload": { "from_peer_id": 1, "to_peer_id": 1840223, "kind": "ICE_CANDIDATE", "ice": { "media": "0", "index": 0, "name": "candidate:1 1 UDP 2122252543 192.0.2.10 51000 typ host" } } }
+  ]
+}

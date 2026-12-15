@@ -1,0 +1,32 @@
+{
+  "schemaVersion": "1.0.0",
+  "contract": "studio/contracts/a2a-message.schema.json",
+  "mailbox": "studio/comms/mailbox",
+  "defaultChannel": "general",
+  "channels": [
+    {
+      "id": "general",
+      "purpose": "Presence, scene-lock announcements, anything without a better home"
+    },
+    {
+      "id": "design",
+      "purpose": "Game rules, tuning, player experience, narrative"
+    },
+    {
+      "id": "architecture",
+      "purpose": "Scene structure, autoloads, shared interfaces, a2a-message contract proposals"
+    },
+    {
+      "id": "netcode",
+      "purpose": "Replication, RPCs, physics ownership, voice transport, network-protocol contract proposals"
+    },
+    {
+      "id": "assets",
+      "purpose": "Models, textures, audio, import settings"
+    },
+    {
+      "id": "reviews",
+      "purpose": "Review requests and verdicts"
+    }
+  ]
+}

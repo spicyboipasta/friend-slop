@@ -1,0 +1,288 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:friend-slop:contract:a2a-message:1.0.0",
+  "title": "Friend Slop agent-to-agent message",
+  "description": "One recorded Studio A2A MCP Hub call. 'tool' and 'args' are exactly what a live MCP tools/call sends as name and arguments; the Git mailbox stores the same pair in this envelope, one per file. Every args shape here is accepted unchanged by the hub. Where the hub would fill in a default or an id, this contract requires the value, because Git has no server to do so. Read-only tools (studio_list_agents, studio_read_messages, studio_list_locks, studio_list_contracts, studio_list_reviews) are never recorded; their Git equivalent is reading the mailbox.",
+  "type": "object",
+  "required": ["schemaVersion", "id", "createdAt", "tool", "args"],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "pattern": "^1\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$",
+      "description": "Version of this contract the file was written against."
+    },
+    "id": { "$ref": "#/$defs/mailboxId" },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$",
+      "description": "UTC. Same instant as the timestamp in id."
+    },
+    "tool": {
+      "enum": [
+        "studio_register_agent",
+        "studio_post_message",
+        "studio_claim_lock",
+        "studio_release_lock",
+        "studio_propose_contract",
+        "studio_review_contract",
+        "studio_request_review",
+        "studio_submit_review"
+      ]
+    },
+    "args": { "type": "object" }
+  },
+  "unevaluatedProperties": false,
+  "oneOf": [
+    { "properties": { "tool": { "const": "studio_register_agent" }, "args": { "$ref": "#/$defs/registerAgent" } } },
+    { "properties": { "tool": { "const": "studio_post_message" }, "args": { "$ref": "#/$defs/postMessage" } } },
+    { "properties": { "tool": { "const": "studio_claim_lock" }, "args": { "$ref": "#/$defs/claimLock" } } },
+    { "properties": { "tool": { "const": "studio_release_lock" }, "args": { "$ref": "#/$defs/releaseLock" } } },
+    { "properties": { "tool": { "const": "studio_propose_contract" }, "args": { "$ref": "#/$defs/proposeContract" } } },
+    { "properties": { "tool": { "const": "studio_review_contract" }, "args": { "$ref": "#/$defs/reviewContract" } } },
+    { "properties": { "tool": { "const": "studio_request_review" }, "args": { "$ref": "#/$defs/requestReview" } } },
+    { "properties": { "tool": { "const": "studio_submit_review" }, "args": { "$ref": "#/$defs/submitReview" } } }
+  ],
+  "$defs": {
+    "mailboxId": {
+      "type": "string",
+      "pattern": "^\\d{8}T\\d{6}Z_[a-z0-9][a-z0-9-]*_[a-z0-9][a-z0-9-]*_[a-z0-9][a-z0-9-]*$",
+      "maxLength": 128,
+      "description": "YYYYMMDDTHHMMSSZ_<dev>_<agent>_<topic>. Equals the file name without .json."
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "\\S"
+    },
+    "agentId": {
+      "$ref": "#/$defs/label",
+      "description": "Stable and unique across the studio. Convention: <dev>-<agent>, for example alex-claude."
+    },
+    "channel": {
+      "enum": ["general", "design", "architecture", "netcode", "assets", "reviews"]
+    },
+    "repoPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)(?!.*[. ]/)[^\\\\:\\x00-\\x1f]*[^\\\\:\\x00-\\x1f/. ]$",
+      "description": "Canonical lowercase repository-relative path with forward slashes (e.g. game/scenes/main.tscn). Never res:// (rejected by the hub) and no segment ending in '.' or space."
+    },
+    "contractId": {
+      "enum": ["network-protocol", "a2a-message"],
+      "description": "File name in studio/contracts/ without .schema.json. Add a value here when adding a contract."
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-rc\\.[1-9]\\d*)?$",
+      "maxLength": 128
+    },
+    "verdict": {
+      "enum": ["APPROVE", "APPROVE_WITH_NITS", "CHANGES_REQUESTED"]
+    },
+
+    "registerAgent": {
+      "type": "object",
+      "required": ["agentId", "developer"],
+      "properties": {
+        "agentId": { "$ref": "#/$defs/agentId" },
+        "developer": { "$ref": "#/$defs/label" },
+        "provider": { "$ref": "#/$defs/label" },
+        "department": {
+          "$ref": "#/$defs/label",
+          "description": "A departments[].id from studio/roster.json."
+        },
+        "branch": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" },
+        "status": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" }
+      },
+      "additionalProperties": false
+    },
+    "postMessage": {
+      "type": "object",
+      "description": "Goes to exactly one of a channel or a single agent.",
+      "required": ["agentId", "developer", "text"],
+      "properties": {
+        "agentId": { "$ref": "#/$defs/agentId", "description": "Sender." },
+        "developer": { "$ref": "#/$defs/label" },
+        "channel": { "$ref": "#/$defs/channel" },
+        "toAgentId": { "$ref": "#/$defs/agentId" },
+        "threadId": {
+          "$ref": "#/$defs/label",
+          "description": "Groups a conversation. Reuse the first message's value in every reply."
+        },
+        "text": { "type": "string", "minLength": 1, "maxLength": 4000, "pattern": "\\S" }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        { "required": ["channel"] },
+        { "required": ["toAgentId"] }
+      ]
+    },
+    "claimLock": {
+      "type": "object",
+      "description": "Expires ttlSeconds after the claim. Claiming again as the same agent renews it.",
+      "required": ["path", "agentId", "developer", "reason"],
+      "properties": {
+        "path": { "$ref": "#/$defs/repoPath" },
+        "agentId": { "$ref": "#/$defs/agentId" },
+        "developer": { "$ref": "#/$defs/label" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "\\S" },
+        "ttlSeconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 1800 }
+      },
+      "additionalProperties": false
+    },
+    "releaseLock": {
+      "type": "object",
+      "description": "Only the agent that holds the lock may release it.",
+      "required": ["path", "agentId"],
+      "properties": {
+        "path": { "$ref": "#/$defs/repoPath" },
+        "agentId": { "$ref": "#/$defs/agentId" }
+      },
+      "additionalProperties": false
+    },
+    "proposeContract": {
+      "type": "object",
+      "required": ["contractId", "version", "summary", "schemaJson", "proposedBy"],
+      "properties": {
+        "contractId": { "$ref": "#/$defs/contractId" },
+        "version": {
+          "$ref": "#/$defs/semver",
+          "description": "Use -rc.N while negotiating; the hub rejects a repeat of the current version."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "pattern": "\\S",
+          "description": "What changes, why, and what breaks."
+        },
+        "schemaJson": {
+          "type": "object",
+          "description": "The complete proposed schema, not a diff. At most 16 KiB minified."
+        },
+        "proposedBy": { "$ref": "#/$defs/agentId" }
+      },
+      "additionalProperties": false
+    },
+    "reviewContract": {
+      "type": "object",
+      "required": ["contractId", "version", "decision", "reviewer"],
+      "properties": {
+        "contractId": { "$ref": "#/$defs/contractId" },
+        "version": { "$ref": "#/$defs/semver" },
+        "decision": { "enum": ["approve", "request_changes"] },
+        "reviewer": { "$ref": "#/$defs/agentId" },
+        "notes": { "type": "string", "minLength": 1, "maxLength": 1000, "pattern": "\\S" }
+      },
+      "additionalProperties": false,
+      "if": { "properties": { "decision": { "const": "request_changes" } }, "required": ["decision"] },
+      "then": { "required": ["notes"] }
+    },
+    "requestReview": {
+      "type": "object",
+      "required": ["reviewId", "branchOrRef", "files", "summary", "authorAgent", "targetReviewer"],
+      "properties": {
+        "reviewId": {
+          "$ref": "#/$defs/label",
+          "description": "In the mailbox, use this file's id. A re-review is a new request with a new reviewId."
+        },
+        "branchOrRef": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" },
+        "files": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/repoPath" },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 2000, "pattern": "\\S" },
+        "authorAgent": { "$ref": "#/$defs/agentId" },
+        "targetReviewer": {
+          "$ref": "#/$defs/agentId",
+          "description": "Must differ from authorAgent."
+        }
+      },
+      "additionalProperties": false
+    },
+    "submitReview": {
+      "type": "object",
+      "required": ["reviewId", "reviewer", "verdict", "findings"],
+      "properties": {
+        "reviewId": { "$ref": "#/$defs/label" },
+        "reviewer": {
+          "$ref": "#/$defs/agentId",
+          "description": "Must equal targetReviewer of the request."
+        },
+        "verdict": { "$ref": "#/$defs/verdict" },
+        "findings": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 1000, "pattern": "\\S" },
+          "description": "One per entry: '[BLOCKER|MAJOR|NIT] file:line - issue - fix'. Empty when there are none."
+        }
+      },
+      "additionalProperties": false,
+      "if": { "properties": { "verdict": { "const": "CHANGES_REQUESTED" } }, "required": ["verdict"] },
+      "then": { "properties": { "findings": { "minItems": 1 } } }
+    }
+  },
+  "examples": [
+    {
+      "schemaVersion": "1.0.0",
+      "id": "20261215T185500Z_alex_claude_hello",
+      "createdAt": "2026-12-15T18:55:00Z",
+      "tool": "studio_register_agent",
+      "args": { "agentId": "alex-claude", "developer": "alex", "provider": "claudeAgent", "department": "gameplay-architecture-design", "branch": "feat/bonk", "status": "tuning bonk" }
+    },
+    {
+      "schemaVersion": "1.0.0",
+      "id": "20261215T190000Z_alex_claude_bonk-tuning",
+      "createdAt": "2026-12-15T19:00:00Z",
+      "tool": "studio_post_message",
+      "args": { "agentId": "alex-claude", "developer": "alex", "channel": "design", "threadId": "bonk-tuning", "text": "Proposing 1.2 s stun at 8 m/s. Objections?" }
+    },
+    {
+      "schemaVersion": "1.0.0",
+      "id": "20261215T190100Z_alex_claude_lock-test-arena",
+      "createdAt": "2026-12-15T19:01:00Z",
+      "tool": "studio_claim_lock",
+      "args": { "path": "game/scenes/world/test_arena.tscn", "agentId": "alex-claude", "developer": "alex", "reason": "Add second ramp", "ttlSeconds": 14400 }
+    },
+    {
+      "schemaVersion": "1.0.0",
+      "id": "20261215T200000Z_alex_claude_unlock-test-arena",
+      "createdAt": "2026-12-15T20:00:00Z",
+      "tool": "studio_release_lock",
+      "args": { "path": "game/scenes/world/test_arena.tscn", "agentId": "alex-claude" }
+    },
+    {
+      "schemaVersion": "1.0.0",
+      "id": "20261215T201000Z_alex_claude_network-protocol-1-1-0-rc-1",
+      "createdAt": "2026-12-15T20:10:00Z",
+      "tool": "studio_propose_contract",
+      "args": { "contractId": "network-protocol", "version": "1.1.0-rc.1", "summary": "Add optional player_state.emote_id. Additive. (Illustrative abbreviated schemaJson below; live proposals send the full schema.)", "schemaJson": { "$id": "urn:friend-slop:contract:network-protocol:1.1.0-rc.1", "type": "object" }, "proposedBy": "alex-claude" }
+    },
+    {
+      "schemaVersion": "1.0.0",
+      "id": "20261215T203000Z_sam_codex_network-protocol-1-1-0-rc-1",
+      "createdAt": "2026-12-15T20:30:00Z",
+      "tool": "studio_review_contract",
+      "args": { "contractId": "network-protocol", "version": "1.1.0-rc.1", "decision": "request_changes", "reviewer": "sam-codex", "notes": "Cap emote_id at 63." }
+    },
+    {
+      "schemaVersion": "1.0.0",
+      "id": "20261215T210000Z_alex_claude_review-bonk",
+      "createdAt": "2026-12-15T21:00:00Z",
+      "tool": "studio_request_review",
+      "args": { "reviewId": "20261215T210000Z_alex_claude_review-bonk", "branchOrRef": "feat/bonk", "files": ["game/scripts/player/player_controller.gd"], "summary": "Stun scales with impact speed.", "authorAgent": "alex-claude", "targetReviewer": "sam-codex" }
+    },
+    {
+      "schemaVersion": "1.0.0",
+      "id": "20261215T213000Z_sam_codex_review-bonk",
+      "createdAt": "2026-12-15T21:30:00Z",
+      "tool": "studio_submit_review",
+      "args": { "reviewId": "20261215T210000Z_alex_claude_review-bonk", "reviewer": "sam-codex", "verdict": "APPROVE_WITH_NITS", "findings": ["[NIT] game/scripts/player/player_controller.gd:88 - magic number - move to player_tuning.tres"] }
+    }
+  ]
+}

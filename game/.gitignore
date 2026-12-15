@@ -1,0 +1,13 @@
+# Godot cache and import state
+.godot/
+.import/
+
+# Local export output
+/export/
+/exports/
+*.exe
+*.pck
+
+# OS junk
+.DS_Store
+Thumbs.db
