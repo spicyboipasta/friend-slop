@@ -774,6 +774,11 @@ async function createAsset(tx, args, now) {
     repoPath: args.repoPath ? projectPath(args.repoPath) : null,
     taskId: args.taskId ? args.taskId.trim() : null,
     imageUrl: args.imageUrl ? validateHttpsImageUrl(args.imageUrl) : null,
+    fileUrl: null,
+    fileName: null,
+    contentType: null,
+    mediaKind: args.assetType === "3d_model" ? "model3d" : (args.assetType === "audio" ? "audio" : "image"),
+    previewImageUrl: null,
     status: "pending",
     reviewedBy: null,
     reviewNotes: "",
@@ -932,7 +937,8 @@ export class StudioHub {
     if (wakeups.length > 0) {
       await this.ringDoorbells(wakeups);
     }
-    if (this.onCommit && (studioChanged || (result.message && !result.message.toAgentId))) {
+    const chatterEvent = ["studio_claim_lock", "studio_release_lock", "studio_propose_contract", "studio_review_contract", "studio_request_review", "studio_submit_review"].includes(name);
+    if (this.onCommit && (studioChanged || chatterEvent || (result.message && !result.message.toAgentId))) {
       await this.onCommit({ name, args, result, hub: this });
     }
     return result;
@@ -1036,10 +1042,35 @@ export class StudioHub {
         discordChannelId: refs.discordChannelId ?? asset.discordChannelId,
         discordMessageId: refs.discordMessageId ?? asset.discordMessageId,
         imageUrl: refs.imageUrl ?? asset.imageUrl,
+        fileUrl: refs.fileUrl ?? asset.fileUrl,
+        fileName: refs.fileName ?? asset.fileName,
+        contentType: refs.contentType ?? asset.contentType,
+        mediaKind: refs.mediaKind ?? asset.mediaKind,
+        previewImageUrl: refs.previewImageUrl ?? asset.previewImageUrl,
       };
       await tx.put(key, updated);
       return updated;
     });
+  }
+
+  async listAllAssets() {
+    return this.storage.transaction(async tx => {
+      const all = await list(tx, "asset:");
+      all.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return all;
+    });
+  }
+
+  async setPublicOrigin(origin) {
+    if (!origin) return;
+    return this.storage.transaction(async tx => {
+      const prev = await tx.get("discord:origin");
+      if (prev !== origin) await tx.put("discord:origin", origin);
+    });
+  }
+
+  async getPublicOrigin() {
+    return this.storage.transaction(async tx => (await tx.get("discord:origin")) ?? null);
   }
 
   async reviewAsset(assetId, { status, reviewedBy, notes = "" }) {

@@ -18,6 +18,10 @@ const commands = [
     description: "Post the live AI Studio Control Panel with Connect and Provider toggle buttons",
   },
   {
+    name: "gallery",
+    description: "Get a private link to the interactive 3D / Drawable Art / Audio Asset Gallery",
+  },
+  {
     name: "set-channel",
     description: "Route Tasks, Asset Gallery previews, or AI Chatter to this Discord channel (Dev role)",
     options: [

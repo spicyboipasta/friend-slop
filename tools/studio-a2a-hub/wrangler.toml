@@ -17,7 +17,7 @@ new_sqlite_classes = ["StudioHubDO"]
 # Never store tokens or webhook credentials in [vars].
 [vars]
 ALLOW_INSECURE_LOCAL = "false"
-DISCORD_CHATTER_PROJECT = "friend-slop"
+DISCORD_CHATTER_PROJECT = ""
 
 [observability]
 enabled = true

@@ -1,3 +1,4 @@
+import { buildViewerUrl, inferMediaKind } from "./asset-viewer.js";
 import { KNOWN_PROVIDERS, summarizeStudio } from "./hub-core.js";
 
 const DISCORD_API = "https://discord.com/api/v10";
@@ -271,13 +272,14 @@ export function renderTaskCardPayload(task, heading = null) {
   };
 }
 
-export function renderAssetCardPayload(asset, { attachmentFilename = null, heading = null } = {}) {
+export function renderAssetCardPayload(asset, { attachmentFilename = null, heading = null, viewerUrl = null } = {}) {
   const statusMap = {
     pending: { label: "👀 Needs Review", color: 0xf59e0b },
     approved: { label: `✅ Approved${asset.reviewedBy ? ` by ${asset.reviewedBy}` : ""}`, color: 0x22c55e },
     changes_requested: { label: `✏️ Changes Requested${asset.reviewedBy ? ` by ${asset.reviewedBy}` : ""}`, color: 0xef4444 },
   };
   const info = statusMap[asset.status] ?? statusMap.pending;
+  const kind = asset.mediaKind ?? inferMediaKind(asset.contentType, asset.assetType);
   const fields = [
     { name: "Status", value: info.label, inline: true },
     { name: "Type", value: labelAssetType(asset.assetType), inline: true },
@@ -296,7 +298,9 @@ export function renderAssetCardPayload(asset, { attachmentFilename = null, headi
   };
   if (attachmentFilename) {
     embed.image = { url: "attachment://" + attachmentFilename };
-  } else if (asset.imageUrl) {
+  } else if (asset.previewImageUrl) {
+    embed.image = { url: asset.previewImageUrl };
+  } else if (asset.imageUrl && kind === "image") {
     embed.image = { url: asset.imageUrl };
   }
 
@@ -305,6 +309,12 @@ export function renderAssetCardPayload(asset, { attachmentFilename = null, headi
     buttons.push({ type: 2, style: 3, label: "👍 Approve", custom_id: `asset:approve:${asset.assetId}` });
   }
   buttons.push({ type: 2, style: 1, label: "✏️ Request Changes", custom_id: `asset:revise:${asset.assetId}` });
+  if (viewerUrl) {
+    const viewLabel = kind === "model3d"
+      ? "🧊 Open 3D Viewer"
+      : (kind === "audio" ? "🔊 Audio Studio" : "🎨 Draw / Markup");
+    buttons.push({ type: 2, style: 5, label: viewLabel, url: viewerUrl });
+  }
 
   return {
     content: heading ?? "",
@@ -505,17 +515,20 @@ async function discordRest(env, send, method, path, body) {
   }
 }
 
-async function discordPostMultipart(env, send, channelId, payload, fileUpload) {
+async function discordPostMultipart(env, send, channelId, payload, files) {
   const token = env.DISCORD_BOT_TOKEN;
   if (typeof token !== "string" || !token.trim()) return { ok: false, skipped: true, data: null };
   try {
+    const list = Array.isArray(files) ? files : [files];
     const form = new FormData();
     form.append("payload_json", JSON.stringify(payload));
-    form.append("files[0]", new Blob([fileUpload.bytes], { type: fileUpload.contentType }), fileUpload.filename);
+    list.forEach((fileUpload, idx) => {
+      form.append(`files[${idx}]`, new Blob([fileUpload.bytes], { type: fileUpload.contentType }), fileUpload.filename);
+    });
     const response = await send(`${DISCORD_API}/channels/${channelId}/messages`, {
       method: "POST",
       redirect: "manual",
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(12000),
       headers: { Authorization: `Bot ${token.trim()}` },
       body: form,
     });
@@ -567,7 +580,7 @@ export async function postTaskWithThread(task, fallbackChannelId, hub, env, send
   return { posted: true, channelId: targetChannelId, messageId, threadId };
 }
 
-export async function publishAssetPreview(asset, hub, env, send, fileUpload = null) {
+export async function publishAssetPreview(asset, hub, env, send, fileUpload = null, { origin = null, previewUpload = null } = {}) {
   if (!env.DISCORD_BOT_TOKEN) return { ok: false, skipped: true };
   const snapshot = await hub.getSnapshot();
   const channels = snapshot.channels ?? {};
@@ -576,23 +589,39 @@ export async function publishAssetPreview(asset, hub, env, send, fileUpload = nu
   const galleryChannelId = channels.assets ?? channels.tasks ?? taskDestination ?? snapshot.panel?.channelId ?? null;
   if (!galleryChannelId) return { ok: false, skipped: true };
 
-  const attachmentFilename = fileUpload ? fileUpload.filename : null;
-  const payload = renderAssetCardPayload(asset, {
-    attachmentFilename,
-    heading: `🖼️ **New Asset Preview (${asset.assetId})** from **${asset.author}**`,
+  const effectiveOrigin = origin ?? env.STUDIO_PUBLIC_ORIGIN ?? (await hub.getPublicOrigin());
+  const viewerUrl = buildViewerUrl(effectiveOrigin, env, asset.assetId);
+  const kind = fileUpload ? inferMediaKind(fileUpload.contentType, asset.assetType) : (asset.mediaKind ?? "image");
+  const embedImageFile = previewUpload ? previewUpload.filename : (fileUpload && kind === "image" ? fileUpload.filename : null);
+  const files = [fileUpload, previewUpload].filter(Boolean);
+
+  const payload = renderAssetCardPayload({ ...asset, mediaKind: kind }, {
+    attachmentFilename: embedImageFile,
+    heading: `🖼️ **New Asset (${asset.assetId})** from **${asset.author}**`,
+    viewerUrl,
   });
 
-  const postTo = channelId => (fileUpload
-    ? discordPostMultipart(env, send, channelId, payload, fileUpload)
+  const postTo = channelId => (files.length > 0
+    ? discordPostMultipart(env, send, channelId, payload, files)
     : discordRest(env, send, "POST", `/channels/${channelId}/messages`, payload));
 
   const primary = await postTo(galleryChannelId);
   if (primary.ok && primary.data?.id) {
-    const cdnUrl = primary.data.attachments?.[0]?.url ?? primary.data.embeds?.[0]?.image?.url ?? null;
+    const attachments = primary.data.attachments ?? [];
+    const primaryAttachment = attachments[0] ?? null;
+    const previewAttachment = previewUpload ? (attachments[1] ?? null) : null;
+    const cdnImage = kind === "image"
+      ? (primaryAttachment?.url ?? primary.data.embeds?.[0]?.image?.url ?? null)
+      : (previewAttachment?.url ?? null);
     await hub.attachAssetDiscordRefs(asset.assetId, {
       discordChannelId: galleryChannelId,
       discordMessageId: primary.data.id,
-      imageUrl: cdnUrl,
+      imageUrl: cdnImage,
+      fileUrl: primaryAttachment?.url ?? asset.imageUrl ?? null,
+      fileName: fileUpload?.filename ?? primaryAttachment?.filename ?? null,
+      contentType: fileUpload?.contentType ?? primaryAttachment?.content_type ?? null,
+      mediaKind: kind,
+      previewImageUrl: previewAttachment?.url ?? null,
     });
   }
 
@@ -601,7 +630,92 @@ export async function publishAssetPreview(asset, hub, env, send, fileUpload = nu
     await postTo(taskDestination);
   }
   await refreshPinnedPanel(hub, env, send);
-  return { ok: primary.ok, channelId: galleryChannelId, messageId: primary.data?.id ?? null };
+  return { ok: primary.ok, channelId: galleryChannelId, messageId: primary.data?.id ?? null, viewerUrl };
+}
+
+export async function applyAssetApproval(assetId, reviewerName, hub, env, send, { origin = null, skipMessagePatch = false } = {}) {
+  const asset = await hub.reviewAsset(assetId, { status: "approved", reviewedBy: reviewerName });
+  const effectiveOrigin = origin ?? env.STUDIO_PUBLIC_ORIGIN ?? (await hub.getPublicOrigin());
+  const viewerUrl = buildViewerUrl(effectiveOrigin, env, asset.assetId);
+  const payload = renderAssetCardPayload(asset, {
+    heading: `✅ **${asset.assetId} approved by ${reviewerName}**`,
+    viewerUrl,
+  });
+  if (!skipMessagePatch && asset.discordChannelId && asset.discordMessageId) {
+    await discordRest(env, send, "PATCH", `/channels/${asset.discordChannelId}/messages/${asset.discordMessageId}`, payload);
+  }
+  if (asset.taskId) {
+    const linked = await hub.getTask(asset.taskId);
+    const dest = linked?.discordThreadId ?? linked?.discordChannelId;
+    if (dest && dest !== asset.discordChannelId) {
+      await discordRest(env, send, "POST", `/channels/${dest}/messages`, {
+        content: `👍 **${reviewerName}** approved asset **${asset.assetId}** (${asset.title})!`,
+        allowed_mentions: { parse: [] },
+      });
+    }
+  }
+  await refreshPinnedPanel(hub, env, send);
+  return { asset, payload };
+}
+
+export async function applyAssetRevision(assetId, { reviewer, notes, markupUpload = null, fallbackChannelId = null, requestedByDiscordId = null, origin = null }, hub, env, send) {
+  const cleanNotes = String(notes ?? "").trim() || "See attached redline sketch markup.";
+  const asset = await hub.reviewAsset(assetId, { status: "changes_requested", reviewedBy: reviewer, notes: cleanNotes });
+  const effectiveOrigin = origin ?? env.STUDIO_PUBLIC_ORIGIN ?? (await hub.getPublicOrigin());
+  const viewerUrl = buildViewerUrl(effectiveOrigin, env, asset.assetId);
+
+  if (asset.discordChannelId && asset.discordMessageId) {
+    await discordRest(
+      env,
+      send,
+      "PATCH",
+      `/channels/${asset.discordChannelId}/messages/${asset.discordMessageId}`,
+      renderAssetCardPayload(asset, {
+        heading: `✏️ **Changes requested on ${asset.assetId} by ${reviewer}**`,
+        viewerUrl,
+      }),
+    );
+  }
+
+  let markupUrl = null;
+  const channels = await hub.getChannels();
+  const galleryCh = channels.assets ?? asset.discordChannelId ?? fallbackChannelId;
+  if (markupUpload && galleryCh && env.DISCORD_BOT_TOKEN) {
+    const postedMarkup = await discordPostMultipart(env, send, galleryCh, {
+      content: `🎨 **Redline sketch markup on ${asset.assetId} (${asset.title})** by **${reviewer}**:\n> ${truncate(cleanNotes, 1500)}`,
+      allowed_mentions: { parse: [] },
+      embeds: [{
+        title: `Markup for ${asset.assetId}: ${truncate(asset.title, 150)}`,
+        color: 0xef4444,
+        image: { url: "attachment://" + markupUpload.filename },
+      }],
+    }, markupUpload);
+    markupUrl = postedMarkup.data?.attachments?.[0]?.url ?? null;
+  }
+
+  const sketchNote = markupUrl ? `\nAnnotated redline sketch image: ${markupUrl}` : "";
+  const linkedTask = asset.taskId ? await hub.getTask(asset.taskId) : null;
+  if (linkedTask && !["completed", "failed", "cancelled"].includes(linkedTask.status)) {
+    await hub.call("studio_update_task", {
+      taskId: linkedTask.taskId,
+      author: reviewer,
+      text: `Asset revision requested on ${asset.assetId} (${asset.title}): ${cleanNotes}${sketchNote}`,
+      fromHuman: true,
+    });
+    return { asset, task: linkedTask, createdTask: false, markupUrl };
+  }
+
+  const enqueueArgs = {
+    title: truncate(`Revise ${asset.assetId}: ${asset.title}`, 120),
+    prompt: `Human (${reviewer}) requested changes on asset ${asset.assetId} (${asset.title})${asset.repoPath ? ` [${asset.repoPath}]` : ""}:\n\n${cleanNotes}${sketchNote}\n\nAfter updating the asset, publish a new preview via scripts/post-asset-preview.mjs or studio_post_asset_preview.`,
+    requestedBy: reviewer,
+  };
+  if (requestedByDiscordId) enqueueArgs.requestedByDiscordId = requestedByDiscordId;
+  const targetChannel = channels.tasks ?? fallbackChannelId ?? asset.discordChannelId;
+  if (targetChannel) enqueueArgs.discordChannelId = targetChannel;
+  const { task } = await hub.call("studio_enqueue_task", enqueueArgs);
+  const routed = await postTaskWithThread(task, fallbackChannelId ?? asset.discordChannelId, hub, env, send);
+  return { asset, task, routed, createdTask: true, markupUrl };
 }
 
 export async function refreshPinnedPanel(hub, env, send) {
@@ -614,21 +728,54 @@ export async function refreshPinnedPanel(hub, env, send) {
 export async function syncDiscordAfterCommit({ name, args, result, hub }, env, send) {
   if (!env.DISCORD_BOT_TOKEN) return;
 
+  const postChatter = async text => {
+    const channels = await hub.getChannels();
+    if (!channels.chatter) return;
+    await discordRest(env, send, "POST", `/channels/${channels.chatter}/messages`, {
+      content: truncate(text, 2000),
+      allowed_mentions: { parse: [] },
+    });
+  };
+
   // Mirror public agent-to-agent chatter into configured #ai-chatter channel (filtered by project if configured).
   if (name === "studio_post_message" && result.message && !result.message.toAgentId) {
     const requiredProject = String(env.DISCORD_CHATTER_PROJECT ?? "").trim().toLowerCase();
     const messageProject = String(result.message.project ?? "").trim().toLowerCase();
     if (requiredProject && messageProject !== requiredProject) return;
-    const channels = await hub.getChannels();
-    if (channels.chatter) {
-      const m = result.message;
-      const header = `**#${m.channel} · ${m.developer} · ${m.agentId}${m.threadId ? ` · thread ${m.threadId}` : ""}**`;
-      await discordRest(env, send, "POST", `/channels/${channels.chatter}/messages`, {
-        content: truncate(`${header}\n${m.text}`, 2000),
-        allowed_mentions: { parse: [] },
-      });
-    }
+    const m = result.message;
+    const header = `**#${m.channel} · ${m.developer} · ${m.agentId}${m.threadId ? ` · thread ${m.threadId}` : ""}**`;
+    await postChatter(`${header}\n${m.text}`);
     return;
+  }
+
+  // Auto-broadcast file locks, contracts, and peer reviews into #ai-chatter so humans can watch AIs coordinate live.
+  if (name === "studio_claim_lock" && result.lock) {
+    await postChatter(`🔒 **${result.lock.developer}** (\`${result.lock.agentId}\`) locked \`${result.lock.path}\` — *${result.lock.reason}*`);
+    return;
+  }
+  if (name === "studio_release_lock" && result.released) {
+    await postChatter(`🔓 \`${args.agentId}\` released lock on \`${result.path}\``);
+    return;
+  }
+  if (name === "studio_propose_contract" && result.contract) {
+    await postChatter(`📜 \`${result.contract.proposedBy}\` proposed contract **${result.contract.contractId} v${result.contract.version}** — *${result.contract.summary}*`);
+    return;
+  }
+  if (name === "studio_review_contract" && result.contract) {
+    await postChatter(`⚖️ \`${args.reviewer}\` voted **${args.decision}** on contract **${result.contract.contractId} v${result.contract.version}**${args.notes ? ` — *${args.notes}*` : ""}`);
+    return;
+  }
+  if (name === "studio_request_review" && result.review) {
+    await postChatter(`🔍 \`${result.review.authorAgent}\` requested peer review from \`${result.review.targetReviewer}\` on **${result.review.branchOrRef}** (${result.review.files.length} file(s)) — *${result.review.summary}*`);
+    return;
+  }
+  if (name === "studio_submit_review" && result.review) {
+    await postChatter(`✅ \`${result.review.reviewer}\` finished peer review on **${result.review.branchOrRef}**: **${result.review.verdict}**`);
+    return;
+  }
+  if (name === "studio_claim_next_task" && result.task) {
+    const dest = result.task.discordThreadId ? ` → <#${result.task.discordThreadId}>` : "";
+    await postChatter(`🚀 \`${result.task.assignedStudioId}\` picked up **${result.task.taskId}: ${result.task.title}** using **${labelProvider(result.task.assignedProvider ?? "auto")}**${dest}`);
   }
 
   // Publish URL-based asset preview via MCP studio_post_asset_preview.
@@ -693,12 +840,14 @@ export async function handleDiscordInteraction(request, hub, env, send) {
 
   const actor = actorFromInteraction(interaction);
   const channelId = interaction.channel_id ?? interaction.channel?.id ?? null;
+  const origin = new URL(request.url).origin;
 
   // Slash commands (type 2).
   if (interaction.type === 2) {
     const command = interaction.data?.name;
     const roleCheck = hasDevRole(interaction, env);
     if (!roleCheck.allowed) return Response.json(ephemeral(`🔒 ${roleCheck.reason}`));
+    await hub.setPublicOrigin(origin);
 
     if (command === "studio") {
       const snapshot = await hub.getSnapshot();
@@ -711,6 +860,23 @@ export async function handleDiscordInteraction(request, hub, env, send) {
         }
       }
       return Response.json({ type: 4, data: payload });
+    }
+
+    if (command === "gallery") {
+      const galleryUrl = buildViewerUrl(origin, env);
+      if (!galleryUrl) return Response.json(ephemeral("Viewer link is unavailable (STUDIO_API_TOKEN not set)."));
+      return Response.json({
+        type: 4,
+        data: {
+          flags: EPHEMERAL_FLAG,
+          content: "🖼️ Open the interactive **Friend Slop Asset Gallery** to spin 3D `.glb` models, draw redline sketches on art/screenshots, and play audio!",
+          allowed_mentions: { parse: [] },
+          components: [{
+            type: 1,
+            components: [{ type: 2, style: 5, label: "🖼️ Open Interactive Asset Gallery", url: galleryUrl }],
+          }],
+        },
+      });
     }
 
     if (command === "set-channel") {
@@ -812,6 +978,7 @@ export async function handleDiscordInteraction(request, hub, env, send) {
 
     const roleCheck = hasDevRole(interaction, env);
     if (!roleCheck.allowed) return Response.json(ephemeral(`🔒 ${roleCheck.reason}`));
+    await hub.setPublicOrigin(origin);
 
     if (customId === "panel:new_task") {
       return Response.json(newTaskModal());
@@ -922,22 +1089,11 @@ export async function handleDiscordInteraction(request, hub, env, send) {
     if (customId.startsWith("asset:approve:")) {
       const assetId = customId.slice("asset:approve:".length);
       try {
-        const asset = await hub.reviewAsset(assetId, { status: "approved", reviewedBy: actor.displayName });
-        if (asset.taskId) {
-          const linked = await hub.getTask(asset.taskId);
-          const dest = linked?.discordThreadId ?? linked?.discordChannelId;
-          if (dest && dest !== channelId) {
-            await discordRest(env, send, "POST", `/channels/${dest}/messages`, {
-              content: `👍 **${actor.displayName}** approved asset **${asset.assetId}** (${asset.title})!`,
-              allowed_mentions: { parse: [] },
-            });
-          }
-        }
-        await refreshPinnedPanel(hub, env, send);
-        return Response.json({
-          type: 7,
-          data: renderAssetCardPayload(asset, { heading: `✅ **${asset.assetId} approved by ${actor.displayName}**` }),
+        const { payload } = await applyAssetApproval(assetId, actor.displayName, hub, env, send, {
+          origin,
+          skipMessagePatch: true,
         });
+        return Response.json({ type: 7, data: payload });
       } catch (err) {
         return Response.json(ephemeral(`⚠️ ${err.message}`));
       }
@@ -955,6 +1111,7 @@ export async function handleDiscordInteraction(request, hub, env, send) {
   if (interaction.type === 5) {
     const roleCheck = hasDevRole(interaction, env);
     if (!roleCheck.allowed) return Response.json(ephemeral(`🔒 ${roleCheck.reason}`));
+    await hub.setPublicOrigin(origin);
 
     const customId = String(interaction.data?.custom_id ?? "");
     const fields = modalFields(interaction);
@@ -1002,45 +1159,21 @@ export async function handleDiscordInteraction(request, hub, env, send) {
       const assetId = customId.slice("modal:revise_asset:".length);
       const notes = String(fields.notes ?? "").trim();
       try {
-        const asset = await hub.reviewAsset(assetId, {
-          status: "changes_requested",
-          reviewedBy: actor.displayName,
+        const outcome = await applyAssetRevision(assetId, {
+          reviewer: actor.displayName,
           notes,
-        });
-        if (asset.discordChannelId && asset.discordMessageId) {
-          await discordRest(
-            env,
-            send,
-            "PATCH",
-            `/channels/${asset.discordChannelId}/messages/${asset.discordMessageId}`,
-            renderAssetCardPayload(asset, { heading: `✏️ **Changes requested on ${asset.assetId} by ${actor.displayName}**` }),
-          );
-        }
-
-        // Route feedback either into an open linked task (ringing its doorbell) or spin up a fresh revision task!
-        const linkedTask = asset.taskId ? await hub.getTask(asset.taskId) : null;
-        if (linkedTask && !["completed", "failed", "cancelled"].includes(linkedTask.status)) {
-          await hub.call("studio_update_task", {
-            taskId: linkedTask.taskId,
-            author: actor.displayName,
-            text: `Asset revision requested on ${asset.assetId} (${asset.title}): ${notes}`,
-            fromHuman: true,
-          });
-          const dest = linkedTask.discordThreadId ? `<#${linkedTask.discordThreadId}>` : `**${linkedTask.taskId}**`;
+          fallbackChannelId: channelId,
+          requestedByDiscordId: actor.discordUserId || undefined,
+          origin,
+        }, hub, env, send);
+        if (!outcome.createdTask) {
+          const dest = outcome.task.discordThreadId ? `<#${outcome.task.discordThreadId}>` : `**${outcome.task.taskId}**`;
           return Response.json(ephemeral(`✏️ Sent your revision notes to ${dest} and rang the studio doorbell!`));
         }
-
-        const channels = await hub.getChannels();
-        const { task } = await hub.call("studio_enqueue_task", {
-          title: truncate(`Revise ${asset.assetId}: ${asset.title}`, 120),
-          prompt: `Human requested changes on asset ${asset.assetId} (${asset.title})${asset.repoPath ? ` [${asset.repoPath}]` : ""}:\n\n${notes}\n\nAfter updating the asset, publish a new preview screenshot via scripts/post-asset-preview.mjs or studio_post_asset_preview.`,
-          requestedBy: actor.displayName,
-          requestedByDiscordId: actor.discordUserId || undefined,
-          discordChannelId: (channels.tasks ?? channelId) || undefined,
-        });
-        const routed = await postTaskWithThread(task, channelId, hub, env, send);
-        const dest = routed.threadId ? `<#${routed.threadId}>` : (routed.channelId ? `<#${routed.channelId}>` : `**${task.taskId}**`);
-        return Response.json(ephemeral(`✏️ Created revision task **${task.taskId}** and rang the studio doorbell! Follow along in ${dest}`));
+        const dest = outcome.routed?.threadId
+          ? `<#${outcome.routed.threadId}>`
+          : (outcome.routed?.channelId ? `<#${outcome.routed.channelId}>` : `**${outcome.task.taskId}**`);
+        return Response.json(ephemeral(`✏️ Created revision task **${outcome.task.taskId}** and rang the studio doorbell! Follow along in ${dest}`));
       } catch (err) {
         return Response.json(ephemeral(`⚠️ Could not request revision: ${err.message}`));
       }

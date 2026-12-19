@@ -427,6 +427,12 @@ test("Channel routing (/set-channel), visual PNG asset uploads, Approve, and Req
   await call("post_message", { agentId: "pasta-claude", developer: "Pasta", channel: "design", project: "friend-slop", text: "Moose looks awesome!" });
   assert.ok(calls.some(c => c.url.endsWith("/channels/ch-chatter/messages") && c.body.content.includes("Moose looks awesome!")));
 
+  // File locks automatically broadcast to #ai-chatter so humans see which files AIs are touching!
+  await call("claim_lock", { path: "game/scenes/world/moose_room.tscn", agentId: "pasta-claude", developer: "Pasta", reason: "Adding moose" });
+  assert.ok(calls.some(c => c.url.endsWith("/channels/ch-chatter/messages") && c.body.content.includes("moose_room.tscn")));
+  await call("release_lock", { path: "game/scenes/world/moose_room.tscn", agentId: "pasta-claude" });
+  assert.ok(calls.some(c => c.url.endsWith("/channels/ch-chatter/messages") && c.body.content.includes("released lock")));
+
   // Upload a real PNG screenshot via POST /api/v1/assets/upload -> posts multipart image to #asset-gallery!
   const form = new FormData();
   form.append("file", new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], { type: "image/png" }), "moose.png");
@@ -446,7 +452,11 @@ test("Channel routing (/set-channel), visual PNG asset uploads, Approve, and Req
   assert.equal(uploaded.asset.imageUrl, "https://cdn.discordapp.com/attachments/1/2/a-1.png");
   const galleryPost = calls.find(c => c.url.endsWith("/channels/ch-gallery/messages") && c.isForm);
   assert.ok(galleryPost);
-  assert.equal(galleryPost.body.embeds[0].image.url, "attachment://a-1-preview.png");
+  assert.equal(galleryPost.body.embeds[0].image.url, "attachment://a-1.png");
+  const viewerBtn = galleryPost.body.components[0].components.find(b => b.style === 5);
+  assert.ok(viewerBtn);
+  assert.match(viewerBtn.label, /Draw \/ Markup/);
+  assert.match(viewerBtn.url, /\/viewer\/A-1\?sig=/);
 
   // Human clicks Request Changes -> modal submits -> creates a revision task AND rings the doorbell!
   const modal = await (await discord({
@@ -470,4 +480,92 @@ test("Channel routing (/set-channel), visual PNG asset uploads, Approve, and Req
   assert.equal(approve.type, 7);
   assert.match(approve.data.content, /A-1 approved by Pasta/);
   assert.equal(approve.data.embeds[0].image.url, "https://cdn.discordapp.com/attachments/1/2/a-1.png");
+});
+
+test("Interactive Asset Viewer serves signed 3D (.glb), audio (.wav), drawable canvas, and markup-to-AI feedback", async () => {
+  const calls = [];
+  const hookUrl = "https://relay.t3.codes/v1/hooks/env1/task1/secret-doorbell";
+  const fakeGlb = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 2, 0, 0, 0]);
+  const fakePng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+  const { call, discord, env } = await createFixture({ DISCORD_BOT_TOKEN: "bot-secret" }, async (url, options) => {
+    if (url.startsWith("https://cdn.discordapp.com/")) {
+      return new Response(fakeGlb, { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
+    }
+    const isForm = options.body instanceof FormData;
+    const parsed = isForm ? JSON.parse(options.body.get("payload_json")) : (options.body ? JSON.parse(options.body) : null);
+    calls.push({ url, method: options.method, isForm, body: parsed });
+    if (options.method === "GET" && url.includes("/messages/")) {
+      return new Response(JSON.stringify({
+        attachments: [{ url: "https://cdn.discordapp.com/attachments/1/2/moose.glb", content_type: "model/gltf-binary" }],
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      id: "msg-v-1",
+      attachments: [{ url: "https://cdn.discordapp.com/attachments/1/2/moose.glb", filename: "a-1.glb", content_type: "model/gltf-binary" }],
+    }), { status: 200 });
+  });
+
+  await call("register_studio", { studioId: "pasta-studio", developer: "Pasta", availableProviders: ["claude"], doorbellUrl: hookUrl });
+  await discord({ type: 2, channel_id: "ch-gallery", member: member("u1", "Pasta"), data: { name: "set-channel", options: [{ name: "role", value: "assets" }] } });
+
+  // 1. Upload a 3D .glb model -> Discord card gets 🧊 Open 3D Viewer link button.
+  const glbForm = new FormData();
+  glbForm.append("file", new Blob([fakeGlb], { type: "model/gltf-binary" }), "moose.glb");
+  glbForm.append("title", "Moose 3D Model");
+  glbForm.append("author", "Pasta (claude)");
+  glbForm.append("assetType", "3d_model");
+  const upGlb = await (await worker.fetch(new Request(ORIGIN + "/api/v1/assets/upload", {
+    method: "POST", headers: { Authorization: "Bearer secret" }, body: glbForm,
+  }), env)).json();
+  assert.equal(upGlb.asset.mediaKind, "model3d");
+  assert.ok(upGlb.discord.viewerUrl);
+
+  // Unsigned viewer access is rejected (401).
+  assert.equal((await worker.fetch(new Request(ORIGIN + "/viewer/A-1"), env)).status, 401);
+
+  // Signed 3D viewer HTML renders <model-viewer> and media proxy streams GLB bytes!
+  const glbPage = await worker.fetch(new Request(upGlb.discord.viewerUrl), env);
+  assert.equal(glbPage.status, 200);
+  const glbHtml = await glbPage.text();
+  assert.match(glbHtml, /<model-viewer/);
+  const sig = new URL(upGlb.discord.viewerUrl).searchParams.get("sig");
+  const mediaRes = await worker.fetch(new Request(`${ORIGIN}/viewer/media/A-1?sig=${sig}`), env);
+  assert.equal(mediaRes.status, 200);
+  assert.equal(mediaRes.headers.get("content-type"), "model/gltf-binary");
+
+  // 2. Upload concept art PNG and submit a drawn redline markup from the web canvas -> posts sketch to Discord & rings doorbell!
+  const imgForm = new FormData();
+  imgForm.append("file", new Blob([fakePng], { type: "image/png" }), "concept.png");
+  imgForm.append("title", "Moose Concept");
+  imgForm.append("author", "Pasta (gemini)");
+  imgForm.append("assetType", "concept_art");
+  const upImg = await (await worker.fetch(new Request(ORIGIN + "/api/v1/assets/upload", {
+    method: "POST", headers: { Authorization: "Bearer secret" }, body: imgForm,
+  }), env)).json();
+  const imgSig = new URL(upImg.discord.viewerUrl).searchParams.get("sig");
+  const imgHtml = await (await worker.fetch(new Request(upImg.discord.viewerUrl), env)).text();
+  assert.match(imgHtml, /drawCanvas/);
+
+  const markupForm = new FormData();
+  markupForm.append("file", new Blob([fakePng], { type: "image/png" }), "a-2-markup.png");
+  markupForm.append("reviewer", "Pasta");
+  markupForm.append("notes", "Make antlers bigger here!");
+  const markupRes = await worker.fetch(new Request(`${ORIGIN}/viewer/api/markup/A-2?sig=${imgSig}`, {
+    method: "POST", body: markupForm,
+  }), env);
+  assert.equal(markupRes.status, 200);
+  const markupData = await markupRes.json();
+  assert.equal(markupData.taskId, "T-1");
+  assert.ok(calls.some(c => c.url === hookUrl && c.body.event === "task_assigned"));
+  assert.ok(calls.some(c => c.isForm && c.body?.content?.includes("Redline sketch markup on A-2")));
+
+  // 3. /gallery slash command returns a signed URL button that renders the full gallery HTML.
+  const galCmd = await (await discord({
+    type: 2, channel_id: "ch-gallery", member: member("u1", "Pasta"), data: { name: "gallery" },
+  })).json();
+  const galUrl = galCmd.data.components[0].components[0].url;
+  const galHtml = await (await worker.fetch(new Request(galUrl), env)).text();
+  assert.match(galHtml, /Interactive Asset Gallery/);
+  assert.match(galHtml, /Moose 3D Model/);
 });
