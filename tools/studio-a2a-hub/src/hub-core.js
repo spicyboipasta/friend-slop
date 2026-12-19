@@ -945,8 +945,9 @@ export class StudioHub {
       seen.add(item.studioId);
       const record = await this.storage.transaction(tx => tx.get("doorbell:" + item.studioId));
       if (!record?.url) continue;
+      const send = this.fetch;
       try {
-        await this.fetch(record.url, {
+        await send(record.url, {
           method: "POST",
           redirect: "manual",
           signal: AbortSignal.timeout(3000),

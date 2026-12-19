@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { handleDiscordInteraction, publishAssetPreview, syncDiscordAfterCommit } from "./discord-bot.js";
+import { handleDiscordInteraction, publishAssetPreview, renderPanelPayload, syncDiscordAfterCommit } from "./discord-bot.js";
 import { HubError, StudioHub } from "./hub-core.js";
 import { handleMcp, json, PROTOCOL, readJson, SERVER } from "./mcp-handler.js";
 
@@ -141,6 +141,41 @@ async function handleAssetUpload(request, hub, env) {
   return json({ asset: latest, discord });
 }
 
+async function handleDiscordSetup(request, hub, env) {
+  if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, { Allow: "POST" });
+  const body = await readJson(request);
+  for (const role of ["tasks", "assets", "chatter"]) {
+    if (typeof body[role] === "string" && body[role].trim()) {
+      await hub.setChannel(role, body[role].trim());
+    }
+  }
+  let panel = null;
+  if (typeof body.controlChannelId === "string" && body.controlChannelId.trim() && env.DISCORD_BOT_TOKEN) {
+    const channelId = body.controlChannelId.trim();
+    const snapshot = await hub.getSnapshot();
+    const payload = renderPanelPayload(snapshot);
+    const send = hub.fetch;
+    const res = await send(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const posted = await res.json();
+      if (posted?.id) {
+        panel = await hub.setPanel(channelId, posted.id);
+        await send(`https://discord.com/api/v10/channels/${channelId}/pins/${posted.id}`, {
+          method: "PUT",
+          redirect: "manual",
+          headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}` },
+        }).catch(() => {});
+      }
+    }
+  }
+  return json({ ok: true, channels: await hub.getChannels(), panel });
+}
+
 export class StudioHubDO {
   constructor(state, env) {
     this.env = env;
@@ -161,6 +196,15 @@ export class StudioHubDO {
         return await handleAssetUpload(request, this.hub, this.env);
       } catch (err) {
         console.error("asset_upload_internal_error", err?.name ?? "Error");
+        return json({ error: "Internal error" }, 500);
+      }
+    }
+    if (url.pathname === "/api/v1/discord/setup") {
+      try {
+        return await handleDiscordSetup(request, this.hub, this.env);
+      } catch (err) {
+        if (err instanceof HubError) return json(err.data, err.status);
+        console.error("discord_setup_internal_error", err?.name ?? "Error");
         return json({ error: "Internal error" }, 500);
       }
     }
