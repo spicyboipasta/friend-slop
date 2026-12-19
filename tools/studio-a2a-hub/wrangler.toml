@@ -12,8 +12,9 @@ tag = "v1"
 new_sqlite_classes = ["StudioHubDO"]
 
 # Use wrangler secret put for STUDIO_API_TOKEN (required),
-# DISCORD_WEBHOOK_URL and DISCORD_CHANNEL_WEBHOOKS_JSON (optional).
-# Never store webhook credentials in [vars].
+# DISCORD_WEBHOOK_URL and DISCORD_CHANNEL_WEBHOOKS_JSON (optional one-way mirror),
+# and DISCORD_PUBLIC_KEY, DISCORD_BOT_TOKEN, DISCORD_DEV_ROLE_ID (two-way Discord Control Panel).
+# Never store tokens or webhook credentials in [vars].
 [vars]
 ALLOW_INSECURE_LOCAL = "false"
 

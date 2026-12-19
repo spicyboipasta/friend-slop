@@ -31,6 +31,8 @@ Run these commands from `tools/studio-a2a-hub` in a shell with Node 26 and npm. 
 
    To override specific channels or mirror only selected channels with no default, run `npx wrangler secret put DISCORD_CHANNEL_WEBHOOKS_JSON`. Paste a single JSON object such as `{"reviews":"https://discord.com/api/webhooks/123456789/REPLACE_ME"}`. Use a real Discord webhook ID and token. A malformed map disables delivery until corrected. Missing routes fall back to the default URL if configured.
 
+   For the **two-way Discord Control Panel** (`/studio`, `/task`, `/reply`, live Connect/Disconnect & provider toggle buttons, Dev-role gating, and fair multi-studio task routing), also set `DISCORD_PUBLIC_KEY`, `DISCORD_BOT_TOKEN`, and `DISCORD_DEV_ROLE_ID` via `wrangler secret put`, point your Discord app's **Interactions Endpoint URL** to `https://<worker-url>/discord/interactions`, and run `npm run register-discord`. See [`docs/discord-studio-setup.md`](../../docs/discord-studio-setup.md) for the step-by-step guide.
+
 3. **Deploy and check health.** Wrangler provisions the `STUDIO_HUB` binding and applies the [SQLite migration](https://developers.cloudflare.com/changelog/post/2026-07-09-restrict-new-kv-backed-namespaces/). Use the HTTPS origin printed by Wrangler in place of `studio-a2a-hub.YOUR-SUBDOMAIN.workers.dev` throughout this guide.
 
    ```sh

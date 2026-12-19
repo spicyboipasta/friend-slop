@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { handleDiscordInteraction, syncDiscordAfterCommit } from "./discord-bot.js";
 import { HubError, StudioHub } from "./hub-core.js";
 import { handleMcp, json, PROTOCOL, readJson, SERVER } from "./mcp-handler.js";
 
@@ -17,7 +18,7 @@ function authorized(request, env, url) {
 function agentCard(origin) {
   return {
     ...SERVER,
-    description: "Friend Slop studio coordination via MCP Streamable HTTP",
+    description: "Friend Slop studio coordination via MCP Streamable HTTP and two-way Discord Control Panel",
     url: origin + "/mcp",
     preferredTransport: "MCP",
     protocolVersion: PROTOCOL,
@@ -30,6 +31,7 @@ function agentCard(origin) {
       { id: "messaging", name: "Studio chat", description: "Presence, channels and direct messages", tags: ["agents", "chat"] },
       { id: "locks", name: "File leases", description: "Coordinate Godot scene edits", tags: ["godot"] },
       { id: "reviews", name: "Review", description: "Negotiate contracts and request peer review", tags: ["contracts", "reviews"] },
+      { id: "dispatch", name: "Fair task dispatch", description: "Two-way Discord control panel, provider toggles, and fair multi-studio task routing", tags: ["discord", "tasks"] },
     ],
   };
 }
@@ -40,6 +42,15 @@ export default {
     if (request.method === "GET") {
       if (url.pathname === "/health") return json({ ok: true, ...SERVER });
       if (url.pathname === "/.well-known/agent.json") return json(agentCard(url.origin));
+    }
+    if (url.pathname === "/discord/interactions") {
+      try {
+        const stub = env.STUDIO_HUB.get(env.STUDIO_HUB.idFromName("studio"));
+        return await stub.fetch(request);
+      } catch (err) {
+        console.error("worker_discord_dispatch_failed", err?.name ?? "Error");
+        return json({ error: "Studio unavailable" }, 503);
+      }
     }
     if (url.pathname !== "/mcp" && !url.pathname.startsWith("/api/v1/")) return json({ error: "Not found" }, 404);
     if (!authorized(request, env, url)) {
@@ -62,15 +73,24 @@ const routes = new Map([
   ["/api/v1/messages", { GET: "studio_read_messages", POST: "studio_post_message" }],
   ["/api/v1/agents", { GET: "studio_list_agents", POST: "studio_register_agent" }],
   ["/api/v1/locks", { GET: "studio_list_locks", POST: "studio_claim_lock", DELETE: "studio_release_lock" }],
+  ["/api/v1/studios", { GET: "studio_list_studios", POST: "studio_register_studio", PATCH: "studio_set_studio_controls", DELETE: "studio_remove_studio" }],
+  ["/api/v1/tasks", { GET: "studio_list_tasks", POST: "studio_enqueue_task", PATCH: "studio_update_task" }],
 ]);
 
 export class StudioHubDO {
   constructor(state, env) {
-    this.hub = new StudioHub(state.storage, { env });
+    this.env = env;
+    this.hub = new StudioHub(state.storage, {
+      env,
+      onCommit: event => syncDiscordAfterCommit(event, env, this.hub.fetch),
+    });
   }
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/discord/interactions") {
+      return handleDiscordInteraction(request, this.hub, this.env, this.hub.fetch);
+    }
     if (url.pathname === "/mcp") return handleMcp(request, this.hub);
     const route = routes.get(url.pathname);
     if (!route) return json({ error: "Not found" }, 404);

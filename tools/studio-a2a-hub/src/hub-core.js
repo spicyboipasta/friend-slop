@@ -1,17 +1,32 @@
 export const HISTORY_LIMIT = 500;
+export const KNOWN_PROVIDERS = ["claude", "codex", "gemini", "grok"];
+export const STUDIO_HEARTBEAT_TTL_MS = 10 * 60 * 1000;
+export const ASSIGNED_STALE_TTL_MS = 5 * 60 * 1000;
+const MAX_STUDIOS = 50;
+const MAX_TASKS = 200;
+const MAX_TASK_UPDATES = 30;
+
 const CHANNELS = ["general", "design", "architecture", "netcode", "assets", "reviews"];
+const TASK_STATUSES = ["queued", "assigned", "in_progress", "completed", "failed", "cancelled"];
+const TERMINAL_TASK_STATUSES = new Set(["completed", "failed", "cancelled"]);
+const PROVIDER_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
 const string = (maxLength = 128) => ({ type: "string", minLength: 1, maxLength, pattern: "\\S" });
+const bool = () => ({ type: "boolean" });
 const choice = (...values) => ({ type: "string", enum: values });
 const number = (maximum, fallback) => ({ type: "integer", minimum: 1, maximum, default: fallback });
 const strings = (maxItems, maxLength) => ({ type: "array", items: string(maxLength), maxItems });
 const agentId = string();
 const developer = string();
+const studioId = string();
+const provider = string(32);
 const channel = choice(...CHANNELS);
 const path = { ...string(512), description: "Repo-relative path with forward slashes (e.g. game/scenes/main.tscn); never res://" };
 const summary = string(2000);
 const contractId = string();
 const reviewId = string();
 const reviewer = string();
+const taskId = string(64);
 
 function tool(name, description, properties = {}, required = [], constraints = {}) {
   return {
@@ -57,6 +72,33 @@ export const TOOLS = [
   tool("list_reviews", "List peer reviews, optionally filtered by status, targetReviewer, and limit (default 50).", {
     status: choice("pending", "completed"), targetReviewer: reviewer, limit: number(100, 50),
   }),
+  tool("register_studio", "Register or heartbeat a live T3 Code studio node and its available AI providers. Preserves Discord toggle switches unless explicitly overridden.", {
+    studioId, developer, availableProviders: strings(16, 32), discordUserId: string(64),
+    connected: bool(), maxConcurrentTasks: number(8, 1), status: string(256),
+  }, ["studioId", "developer"]),
+  tool("list_studios", "List connected and offline T3 Code studios, enabled providers per studio, fairness scores, and next-up studio."),
+  tool("set_studio_controls", "Connect/disconnect a studio or toggle specific AI providers on/off. Re-routes unstarted tasks if a studio disconnects or disables a provider.", {
+    studioId, developer, discordUserId: string(64), connected: bool(), toggleConnected: bool(),
+    providers: { type: "object" }, toggleProvider: provider, maxConcurrentTasks: number(8, 1), status: string(256),
+  }, ["studioId"]),
+  tool("remove_studio", "Remove a studio node from the control panel and re-route any unstarted tasks it held.", {
+    studioId,
+  }, ["studioId"]),
+  tool("enqueue_task", "Add a task to the fair studio queue and auto-assign it to the fairest live studio with a matching enabled provider.", {
+    title: string(200), prompt: string(4000), requestedBy: string(), requestedProvider: provider,
+    requestedByDiscordId: string(64), discordChannelId: string(64), discordMessageId: string(64),
+  }, ["title", "prompt", "requestedBy"]),
+  tool("claim_next_task", "Heartbeat a T3 Code studio and automatically claim its next assigned or compatible queued task plus any unread human Discord replies.", {
+    studioId, developer, availableProviders: strings(16, 32), status: string(256),
+  }, ["studioId"]),
+  tool("update_task", "Post a progress update, human reply, or final completion/failure on a studio task.", {
+    taskId, author: string(), text: string(4000),
+    status: choice("in_progress", "completed", "failed", "cancelled"),
+    resultSummary: string(2000), studioId, fromHuman: bool(),
+  }, ["taskId", "author", "text"]),
+  tool("list_tasks", "List studio tasks filtered by status (or 'open'), assignedStudioId, and limit (default 25).", {
+    status: choice("open", ...TASK_STATUSES), assignedStudioId: studioId, limit: number(100, 25),
+  }),
 ];
 
 export class HubError extends Error {
@@ -75,6 +117,7 @@ function valid(value, schema) {
   if (schema.enum) return schema.enum.includes(value);
   switch (schema.type) {
     case "object": return isObject(value);
+    case "boolean": return typeof value === "boolean";
     case "integer": return Number.isInteger(value) && value >= schema.minimum && value <= schema.maximum;
     case "array": return Array.isArray(value) && value.length >= (schema.minItems ?? 0)
       && value.length <= schema.maxItems && value.every(item => valid(item, schema.items));
@@ -120,6 +163,194 @@ function projectPath(raw) {
     throw new HubError("Expected a repo-relative file path without traversal");
   }
   return parts.join("/");
+}
+
+export function normalizeProvider(raw) {
+  const clean = String(raw ?? "").trim().toLowerCase();
+  if (!PROVIDER_KEY_RE.test(clean)) throw new HubError("Invalid provider name: " + raw);
+  return clean;
+}
+
+export function isStudioLive(studio, now) {
+  if (!studio?.connected || !studio.lastHeartbeatAt) return false;
+  const age = now - Date.parse(studio.lastHeartbeatAt);
+  return Number.isFinite(age) && age <= STUDIO_HEARTBEAT_TTL_MS;
+}
+
+export function summarizeStudio(studio, now) {
+  const providers = studio.providers ?? {};
+  const enabledProviders = Object.entries(providers).filter(([, on]) => on).map(([name]) => name).sort();
+  return {
+    ...studio,
+    live: isStudioLive(studio, now),
+    enabledProviders,
+  };
+}
+
+function defaultProvidersMap(availableList) {
+  const map = {};
+  for (const name of availableList ?? KNOWN_PROVIDERS) {
+    map[normalizeProvider(name)] = true;
+  }
+  return map;
+}
+
+function mergeProviders(existing, availableList) {
+  const next = { ...(existing ?? {}) };
+  if (Array.isArray(availableList) && availableList.length > 0) {
+    const reported = new Set(availableList.map(normalizeProvider));
+    for (const key of Object.keys(next)) {
+      if (!reported.has(key)) delete next[key];
+    }
+    for (const name of reported) {
+      if (!Object.hasOwn(next, name)) next[name] = true;
+    }
+  } else if (Object.keys(next).length === 0) {
+    return defaultProvidersMap(KNOWN_PROVIDERS);
+  }
+  return next;
+}
+
+function pickProviderForStudio(studio, requestedProvider) {
+  if (requestedProvider && requestedProvider !== "auto") {
+    return studio.providers?.[requestedProvider] ? requestedProvider : null;
+  }
+  const enabled = Object.entries(studio.providers ?? {})
+    .filter(([, on]) => on)
+    .map(([name]) => name)
+    .sort((a, b) => {
+      const diff = (studio.providerUsage?.[a] ?? 0) - (studio.providerUsage?.[b] ?? 0);
+      return diff !== 0 ? diff : a.localeCompare(b);
+    });
+  return enabled[0] ?? null;
+}
+
+function pickFairestStudio(studios, requestedProvider, now) {
+  const candidates = [];
+  for (const studio of studios) {
+    if (!isStudioLive(studio, now)) continue;
+    if ((studio.activeTaskIds?.length ?? 0) >= (studio.maxConcurrentTasks ?? 1)) continue;
+    const chosenProvider = pickProviderForStudio(studio, requestedProvider);
+    if (!chosenProvider) continue;
+    candidates.push({ studio, chosenProvider });
+  }
+  candidates.sort((a, b) => {
+    const loadDiff = (a.studio.activeTaskIds?.length ?? 0) - (b.studio.activeTaskIds?.length ?? 0);
+    if (loadDiff !== 0) return loadDiff;
+    const fairnessDiff = (a.studio.completedCount ?? 0) - (b.studio.completedCount ?? 0);
+    if (fairnessDiff !== 0) return fairnessDiff;
+    const timeDiff = (a.studio.lastAssignedAt ?? "").localeCompare(b.studio.lastAssignedAt ?? "");
+    if (timeDiff !== 0) return timeDiff;
+    return a.studio.studioId.localeCompare(b.studio.studioId);
+  });
+  return candidates[0] ?? null;
+}
+
+async function reconcileAndRoute(tx, now) {
+  const timestamp = new Date(now).toISOString();
+  const studioMap = new Map();
+  for (const [key, studio] of await tx.list({ prefix: "node:" })) {
+    studioMap.set(studio.studioId, { key, studio, dirty: false });
+  }
+  const taskEntries = [];
+  for (const [key, task] of await tx.list({ prefix: "task:" })) {
+    taskEntries.push({ key, task, dirty: false });
+  }
+  const taskById = new Map(taskEntries.map(entry => [entry.task.taskId, entry]));
+
+  // Clean up dangling activeTaskIds and release stale or invalidated unstarted assignments.
+  for (const entry of studioMap.values()) {
+    const cleaned = (entry.studio.activeTaskIds ?? []).filter(id => {
+      const taskEntry = taskById.get(id);
+      return taskEntry && !TERMINAL_TASK_STATUSES.has(taskEntry.task.status)
+        && taskEntry.task.assignedStudioId === entry.studio.studioId;
+    });
+    if (cleaned.length !== (entry.studio.activeTaskIds ?? []).length) {
+      entry.studio.activeTaskIds = cleaned;
+      entry.dirty = true;
+    }
+  }
+
+  for (const entry of taskEntries) {
+    const task = entry.task;
+    if (task.status !== "assigned") continue;
+    const holder = studioMap.get(task.assignedStudioId);
+    const assignedAge = task.assignedAt ? now - Date.parse(task.assignedAt) : Infinity;
+    const providerEnabled = Boolean(holder?.studio.providers?.[task.assignedProvider]);
+    const stillValid = holder && isStudioLive(holder.studio, now) && providerEnabled && assignedAge <= ASSIGNED_STALE_TTL_MS;
+    if (!stillValid) {
+      if (holder) {
+        holder.studio.activeTaskIds = (holder.studio.activeTaskIds ?? []).filter(id => id !== task.taskId);
+        holder.dirty = true;
+      }
+      task.status = "queued";
+      task.assignedStudioId = null;
+      task.assignedProvider = null;
+      task.assignedAt = null;
+      task.updatedAt = timestamp;
+      entry.dirty = true;
+    }
+  }
+
+  // Assign queued tasks in FIFO order to the fairest eligible live studio.
+  const queued = taskEntries
+    .filter(entry => entry.task.status === "queued")
+    .sort((a, b) => a.task.createdAt.localeCompare(b.task.createdAt));
+
+  for (const entry of queued) {
+    const pick = pickFairestStudio([...studioMap.values()].map(item => item.studio), entry.task.requestedProvider, now);
+    if (!pick) continue;
+    const target = studioMap.get(pick.studio.studioId);
+    entry.task.status = "assigned";
+    entry.task.assignedStudioId = target.studio.studioId;
+    entry.task.assignedProvider = pick.chosenProvider;
+    entry.task.assignedAt = timestamp;
+    entry.task.updatedAt = timestamp;
+    entry.dirty = true;
+
+    target.studio.activeTaskIds = [...(target.studio.activeTaskIds ?? []), entry.task.taskId];
+    target.studio.lastAssignedAt = timestamp;
+    target.dirty = true;
+  }
+
+  for (const entry of studioMap.values()) {
+    if (entry.dirty) await tx.put(entry.key, entry.studio);
+  }
+  for (const entry of taskEntries) {
+    if (entry.dirty) await tx.put(entry.key, entry.task);
+  }
+
+  return {
+    studios: [...studioMap.values()].map(entry => entry.studio),
+    tasks: taskEntries.map(entry => entry.task),
+  };
+}
+
+function buildStudioOverview(studios, now) {
+  const summaries = studios
+    .map(studio => summarizeStudio(studio, now))
+    .sort((a, b) => {
+      if (a.live !== b.live) return a.live ? -1 : 1;
+      if (a.connected !== b.connected) return a.connected ? -1 : 1;
+      return a.studioId.localeCompare(b.studioId);
+    });
+
+  const providerCounts = {};
+  for (const name of KNOWN_PROVIDERS) providerCounts[name] = 0;
+  for (const studio of summaries) {
+    if (!studio.live) continue;
+    for (const [name, on] of Object.entries(studio.providers ?? {})) {
+      if (!Object.hasOwn(providerCounts, name)) providerCounts[name] = 0;
+      if (on) providerCounts[name] += 1;
+    }
+  }
+  const nextPick = pickFairestStudio(studios, "auto", now);
+  return {
+    studios: summaries,
+    availableProviders: providerCounts,
+    nextUpStudioId: nextPick?.studio.studioId ?? null,
+    nextUpProvider: nextPick?.chosenProvider ?? null,
+  };
 }
 
 async function mirror(message, env, send) {
@@ -207,21 +438,259 @@ async function list(tx, prefix) {
   return [...(await tx.list({ prefix })).values()];
 }
 
-async function save(tx, prefix, id, record, exists) {
+async function save(tx, prefix, id, record, exists, limit = 100) {
   if (!exists) {
-    const rows = await tx.list({ prefix, limit: 100 });
-    if (rows.size >= 100) {
-      // Only rotate stale presence and finished reviews. Never evict an open request or contract.
+    const rows = await tx.list({ prefix, limit });
+    if (rows.size >= limit) {
+      // Only rotate stale presence and finished reviews/tasks. Never evict an open request or contract.
       let oldest;
       for (const [key, row] of rows) {
-        const time = row.lastSeen ?? row.submittedAt;
+        const time = row.lastSeen ?? row.submittedAt ?? row.completedAt;
         if (time && (!oldest || time < oldest.time)) oldest = { key, time };
       }
-      if (!oldest) throw new HubError("Collection full (100 records)", 409);
+      if (!oldest) throw new HubError(`Collection full (${limit} records)`, 409);
       await tx.delete(oldest.key);
     }
   }
   await tx.put(prefix + id, record);
+}
+
+async function registerStudio(tx, args, now) {
+  const timestamp = new Date(now).toISOString();
+  const key = "node:" + args.studioId;
+  const previous = await tx.get(key);
+  const studio = {
+    studioId: args.studioId,
+    developer: args.developer,
+    discordUserId: args.discordUserId ?? previous?.discordUserId ?? null,
+    connected: Object.hasOwn(args, "connected") ? args.connected : (previous?.connected ?? true),
+    providers: mergeProviders(previous?.providers, args.availableProviders),
+    maxConcurrentTasks: args.maxConcurrentTasks ?? previous?.maxConcurrentTasks ?? 1,
+    activeTaskIds: previous?.activeTaskIds ?? [],
+    completedCount: previous?.completedCount ?? 0,
+    providerUsage: previous?.providerUsage ?? {},
+    lastAssignedAt: previous?.lastAssignedAt ?? null,
+    lastHeartbeatAt: timestamp,
+    lastSeen: timestamp,
+    status: args.status ?? previous?.status ?? "Ready for tasks",
+  };
+  await save(tx, "node:", args.studioId, studio, previous, MAX_STUDIOS);
+  const { studios } = await reconcileAndRoute(tx, now);
+  const latest = studios.find(item => item.studioId === args.studioId) ?? studio;
+  return { studio: summarizeStudio(latest, now), studioChanged: true };
+}
+
+async function setStudioControls(tx, args, now) {
+  const timestamp = new Date(now).toISOString();
+  const key = "node:" + args.studioId;
+  const previous = await tx.get(key);
+  const providers = { ...(previous?.providers ?? defaultProvidersMap(KNOWN_PROVIDERS)) };
+  if (args.providers) {
+    const entries = Object.entries(args.providers);
+    if (entries.length > 16) throw new HubError("Too many providers (max 16)");
+    for (const [rawKey, value] of entries) {
+      if (typeof value !== "boolean") throw new HubError("Provider toggle must be true or false: " + rawKey);
+      providers[normalizeProvider(rawKey)] = value;
+    }
+  }
+  if (args.toggleProvider) {
+    const name = normalizeProvider(args.toggleProvider);
+    providers[name] = !providers[name];
+  }
+  let connected = previous?.connected ?? false;
+  if (Object.hasOwn(args, "connected")) connected = args.connected;
+  else if (args.toggleConnected) connected = !connected;
+
+  const studio = {
+    studioId: args.studioId,
+    developer: args.developer ?? previous?.developer ?? args.studioId,
+    discordUserId: args.discordUserId ?? previous?.discordUserId ?? null,
+    connected,
+    providers,
+    maxConcurrentTasks: args.maxConcurrentTasks ?? previous?.maxConcurrentTasks ?? 1,
+    activeTaskIds: previous?.activeTaskIds ?? [],
+    completedCount: previous?.completedCount ?? 0,
+    providerUsage: previous?.providerUsage ?? {},
+    lastAssignedAt: previous?.lastAssignedAt ?? null,
+    lastHeartbeatAt: previous?.lastHeartbeatAt ?? null,
+    lastSeen: timestamp,
+    status: args.status ?? (connected ? (previous?.status === "Disconnected" ? "Ready for tasks" : (previous?.status ?? "Ready for tasks")) : "Disconnected"),
+  };
+  await save(tx, "node:", args.studioId, studio, previous, MAX_STUDIOS);
+  const { studios } = await reconcileAndRoute(tx, now);
+  const latest = studios.find(item => item.studioId === args.studioId) ?? studio;
+  return { studio: summarizeStudio(latest, now), studioChanged: true };
+}
+
+async function enqueueTask(tx, args, now) {
+  const timestamp = new Date(now).toISOString();
+  const requestedProvider = args.requestedProvider ? normalizeProvider(args.requestedProvider) : "auto";
+  const seq = ((await tx.get("task_seq")) ?? 0) + 1;
+  await tx.put("task_seq", seq);
+  const id = "T-" + seq;
+  const task = {
+    taskId: id,
+    title: args.title.trim(),
+    prompt: args.prompt.trim(),
+    requestedBy: args.requestedBy.trim(),
+    requestedByDiscordId: args.requestedByDiscordId ?? null,
+    requestedProvider,
+    status: "queued",
+    assignedStudioId: null,
+    assignedProvider: null,
+    discordChannelId: args.discordChannelId ?? null,
+    discordMessageId: args.discordMessageId ?? null,
+    updates: [],
+    updateSeq: 0,
+    resultSummary: null,
+    lastAgentReadSeq: 0,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    assignedAt: null,
+    startedAt: null,
+    completedAt: null,
+  };
+  await save(tx, "task:", id, task, false, MAX_TASKS);
+  const { tasks } = await reconcileAndRoute(tx, now);
+  const latest = tasks.find(item => item.taskId === id) ?? task;
+  return { task: latest, studioChanged: true };
+}
+
+async function claimNextTask(tx, args, now) {
+  const timestamp = new Date(now).toISOString();
+  const key = "node:" + args.studioId;
+  const previous = await tx.get(key);
+  if (!previous && !args.developer) {
+    throw new HubError("Unknown studio. Call studio_register_studio first or pass developer.", 404);
+  }
+  const studio = {
+    studioId: args.studioId,
+    developer: args.developer ?? previous.developer,
+    discordUserId: previous?.discordUserId ?? null,
+    connected: previous?.connected ?? true,
+    providers: mergeProviders(previous?.providers, args.availableProviders),
+    maxConcurrentTasks: previous?.maxConcurrentTasks ?? 1,
+    activeTaskIds: previous?.activeTaskIds ?? [],
+    completedCount: previous?.completedCount ?? 0,
+    providerUsage: previous?.providerUsage ?? {},
+    lastAssignedAt: previous?.lastAssignedAt ?? null,
+    lastHeartbeatAt: timestamp,
+    lastSeen: timestamp,
+    status: args.status ?? previous?.status ?? "Ready for tasks",
+  };
+  await save(tx, "node:", args.studioId, studio, previous, MAX_STUDIOS);
+
+  const { studios, tasks } = await reconcileAndRoute(tx, now);
+  const currentStudio = studios.find(item => item.studioId === args.studioId) ?? studio;
+
+  // Claim the oldest task assigned to this studio.
+  const assigned = tasks
+    .filter(item => item.assignedStudioId === args.studioId && item.status === "assigned")
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0] ?? null;
+
+  let claimedTask = null;
+  if (assigned) {
+    assigned.status = "in_progress";
+    assigned.startedAt = timestamp;
+    assigned.updatedAt = timestamp;
+    assigned.lastAgentReadSeq = assigned.updateSeq ?? 0;
+    await tx.put("task:" + assigned.taskId, assigned);
+    currentStudio.status = `Working on ${assigned.taskId} (${assigned.assignedProvider})`;
+    await tx.put(key, currentStudio);
+    claimedTask = assigned;
+  }
+
+  // Also collect unread human replies on active in_progress tasks owned by this studio.
+  const activeTasksWithReplies = [];
+  for (const item of tasks) {
+    if (item.assignedStudioId !== args.studioId || item.status !== "in_progress") continue;
+    if (claimedTask && item.taskId === claimedTask.taskId) continue;
+    const readSeq = item.lastAgentReadSeq ?? 0;
+    const unread = (item.updates ?? []).filter(u => u.fromHuman && (u.seq ?? 0) > readSeq);
+    if (unread.length > 0) {
+      item.lastAgentReadSeq = item.updateSeq ?? readSeq;
+      await tx.put("task:" + item.taskId, item);
+      activeTasksWithReplies.push({ taskId: item.taskId, title: item.title, unreadReplies: unread });
+    }
+  }
+
+  return {
+    studio: summarizeStudio(currentStudio, now),
+    task: claimedTask,
+    activeTasksWithReplies,
+    studioChanged: Boolean(claimedTask),
+  };
+}
+
+async function updateTask(tx, args, now) {
+  const timestamp = new Date(now).toISOString();
+  const key = "task:" + args.taskId;
+  const task = await tx.get(key);
+  if (!task) throw new HubError("Unknown task", 404);
+
+  const seq = (task.updateSeq ?? 0) + 1;
+  task.updateSeq = seq;
+  const entry = {
+    seq,
+    author: args.author.trim(),
+    text: args.text.trim(),
+    timestamp,
+    fromHuman: Boolean(args.fromHuman),
+  };
+  task.updates = [...(task.updates ?? []).slice(-(MAX_TASK_UPDATES - 1)), entry];
+  task.updatedAt = timestamp;
+  if (!entry.fromHuman) task.lastAgentReadSeq = seq;
+  if (args.resultSummary) task.resultSummary = args.resultSummary.trim();
+
+  const previousStatus = task.status;
+  if (args.status) {
+    if (TERMINAL_TASK_STATUSES.has(previousStatus) && args.status !== previousStatus) {
+      throw new HubError(`Task is already ${previousStatus}`, 409);
+    }
+    task.status = args.status;
+  }
+
+  if (args.status && TERMINAL_TASK_STATUSES.has(args.status) && !TERMINAL_TASK_STATUSES.has(previousStatus)) {
+    task.completedAt = timestamp;
+    if (task.assignedStudioId) {
+      const studioKey = "node:" + task.assignedStudioId;
+      const studio = await tx.get(studioKey);
+      if (studio) {
+        studio.activeTaskIds = (studio.activeTaskIds ?? []).filter(id => id !== task.taskId);
+        if (args.status === "completed") {
+          studio.completedCount = (studio.completedCount ?? 0) + 1;
+          if (task.assignedProvider) {
+            studio.providerUsage = { ...(studio.providerUsage ?? {}) };
+            studio.providerUsage[task.assignedProvider] = (studio.providerUsage[task.assignedProvider] ?? 0) + 1;
+          }
+        }
+        studio.status = studio.activeTaskIds.length
+          ? `Working on ${studio.activeTaskIds[0]}`
+          : (studio.connected ? "Ready for tasks" : "Disconnected");
+        await tx.put(studioKey, studio);
+      }
+    }
+  }
+
+  await tx.put(key, task);
+  await reconcileAndRoute(tx, now);
+  return { task, update: entry, studioChanged: true };
+}
+
+async function listTasks(tx, args, now) {
+  const { tasks } = await reconcileAndRoute(tx, now);
+  const filtered = tasks.filter(item => {
+    if (args.assignedStudioId && item.assignedStudioId !== args.assignedStudioId) return false;
+    if (args.status === "open") return !TERMINAL_TASK_STATUSES.has(item.status);
+    if (args.status && item.status !== args.status) return false;
+    return true;
+  });
+  const rank = status => ({ in_progress: 0, assigned: 1, queued: 2, completed: 3, failed: 4, cancelled: 5 }[status] ?? 9);
+  filtered.sort((a, b) => {
+    const r = rank(a.status) - rank(b.status);
+    return r !== 0 ? r : b.updatedAt.localeCompare(a.updatedAt);
+  });
+  return { tasks: filtered.slice(0, args.limit ?? 25) };
 }
 
 async function execute(tx, name, args, now) {
@@ -297,22 +766,84 @@ async function execute(tx, name, args, now) {
         : a.status === "pending" ? -1 : 1));
       return { reviews: filtered.slice(0, args.limit ?? 50) };
     }
+    case "studio_register_studio": return registerStudio(tx, args, now);
+    case "studio_list_studios": {
+      const { studios } = await reconcileAndRoute(tx, now);
+      return buildStudioOverview(studios, now);
+    }
+    case "studio_set_studio_controls": return setStudioControls(tx, args, now);
+    case "studio_remove_studio": {
+      const key = "node:" + args.studioId;
+      const existing = await tx.get(key);
+      if (!existing) throw new HubError("Unknown studio", 404);
+      await tx.delete(key);
+      await reconcileAndRoute(tx, now);
+      return { removed: true, studioId: args.studioId, studioChanged: true };
+    }
+    case "studio_enqueue_task": return enqueueTask(tx, args, now);
+    case "studio_claim_next_task": return claimNextTask(tx, args, now);
+    case "studio_update_task": return updateTask(tx, args, now);
+    case "studio_list_tasks": return listTasks(tx, args, now);
   }
 }
 
 export class StudioHub {
-  constructor(storage, { env = {}, fetch = globalThis.fetch, now = Date.now } = {}) {
+  constructor(storage, { env = {}, fetch = globalThis.fetch, now = Date.now, onCommit = null } = {}) {
     this.storage = storage;
     this.env = env;
     this.fetch = fetch;
     this.now = now;
+    this.onCommit = onCommit;
   }
 
   async call(name, args = {}) {
     validate(name, args);
     const result = await this.storage.transaction(tx => execute(tx, name, args, this.now()));
+    const studioChanged = Boolean(result.studioChanged);
+    delete result.studioChanged;
     // A transaction can retry. External side effects must happen only after commit.
     if (result.message) result.discord = await mirror(result.message, this.env, this.fetch);
+    if (this.onCommit && studioChanged) {
+      await this.onCommit({ name, args, result, hub: this });
+    }
     return result;
+  }
+
+  async getSnapshot() {
+    const now = this.now();
+    return this.storage.transaction(async tx => {
+      const { studios, tasks } = await reconcileAndRoute(tx, now);
+      const overview = buildStudioOverview(studios, now);
+      const openTasks = tasks
+        .filter(item => !TERMINAL_TASK_STATUSES.has(item.status))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, 8);
+      const panel = (await tx.get("discord:panel")) ?? null;
+      return { ...overview, openTasks, panel };
+    });
+  }
+
+  async setPanel(channelId, messageId) {
+    return this.storage.transaction(async tx => {
+      const panel = { channelId, messageId, updatedAt: new Date(this.now()).toISOString() };
+      await tx.put("discord:panel", panel);
+      return panel;
+    });
+  }
+
+  async findStudioByDiscordUser(discordUserId, fallbackName) {
+    return this.storage.transaction(async tx => {
+      const all = await list(tx, "node:");
+      const exact = all.find(studio => studio.discordUserId === discordUserId);
+      if (exact) return exact;
+      const cleanName = String(fallbackName ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-|-$/g, "");
+      if (cleanName) {
+        const byDev = all.find(studio => !studio.discordUserId && (
+          studio.developer.toLowerCase() === cleanName || studio.studioId.toLowerCase() === cleanName
+        ));
+        if (byDev) return byDev;
+      }
+      return null;
+    });
   }
 }

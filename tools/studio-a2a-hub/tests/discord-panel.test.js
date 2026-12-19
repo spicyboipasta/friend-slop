@@ -1,0 +1,326 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker, { StudioHubDO } from "../src/worker.js";
+import { STUDIO_HEARTBEAT_TTL_MS, StudioHub } from "../src/hub-core.js";
+import { syncDiscordAfterCommit } from "../src/discord-bot.js";
+
+class Storage {
+  rows = new Map();
+  tail = Promise.resolve();
+
+  transaction(fn) {
+    const run = this.tail.then(async () => {
+      const rows = new Map(this.rows);
+      const result = await fn({
+        get: async key => structuredClone(rows.get(key)),
+        put: async (key, value) => rows.set(key, structuredClone(value)),
+        delete: async key => rows.delete(key),
+        list: async ({ prefix, reverse, limit }) => {
+          const keys = [...rows.keys()].filter(key => key.startsWith(prefix)).sort();
+          if (reverse) keys.reverse();
+          return new Map(keys.slice(0, limit).map(key => [key, structuredClone(rows.get(key))]));
+        },
+      });
+      this.rows = rows;
+      return result;
+    });
+    this.tail = run.catch(() => {});
+    return run;
+  }
+}
+
+const toHex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+const DEV_ROLE = "999888777";
+const ORIGIN = "https://studio.example";
+
+async function makeKeypair() {
+  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const rawPub = await crypto.subtle.exportKey("raw", pair.publicKey);
+  return { privateKey: pair.privateKey, publicKeyHex: toHex(rawPub) };
+}
+
+async function createFixture(vars = {}, send = async () => new Response(JSON.stringify({ id: "msg-panel-1" }), { status: 200 })) {
+  const keys = await makeKeypair();
+  let time = Date.parse("2026-07-01T12:00:00Z");
+  const storage = new Storage();
+  const env = {
+    STUDIO_API_TOKEN: "secret",
+    DISCORD_PUBLIC_KEY: keys.publicKeyHex,
+    DISCORD_DEV_ROLE_ID: DEV_ROLE,
+    ...vars,
+  };
+  const instance = new StudioHubDO({ storage }, env);
+  instance.hub = new StudioHub(storage, {
+    env,
+    fetch: send,
+    now: () => time,
+    onCommit: event => syncDiscordAfterCommit(event, env, send),
+  });
+  env.STUDIO_HUB = { idFromName: name => name, get: () => instance };
+
+  async function call(name, args = {}, expectedError = false) {
+    const res = await worker.fetch(new Request(ORIGIN + "/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer secret",
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "studio_" + name, arguments: args } }),
+    }), env);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.result.isError, expectedError, JSON.stringify(data.result));
+    return JSON.parse(data.result.content[0].text);
+  }
+
+  async function discord(payload, { sign = true, timestamp = "1751371200" } = {}) {
+    const raw = JSON.stringify(payload);
+    const headers = { "Content-Type": "application/json" };
+    if (sign) {
+      const sig = await crypto.subtle.sign("Ed25519", keys.privateKey, new TextEncoder().encode(timestamp + raw));
+      headers["x-signature-ed25519"] = toHex(sig);
+      headers["x-signature-timestamp"] = timestamp;
+    } else {
+      headers["x-signature-ed25519"] = "00".repeat(64);
+      headers["x-signature-timestamp"] = timestamp;
+    }
+    return worker.fetch(new Request(ORIGIN + "/discord/interactions", {
+      method: "POST",
+      headers,
+      body: raw,
+    }), env);
+  }
+
+  return { call, discord, storage, env, advance: ms => { time += ms; } };
+}
+
+const member = (id, username, roles = [DEV_ROLE]) => ({
+  roles,
+  user: { id, username, global_name: username },
+});
+
+test("Discord interactions verify Ed25519 signature and respond to PING", async () => {
+  const { discord } = await createFixture();
+  assert.equal((await discord({ type: 1 }, { sign: false })).status, 401);
+  const ok = await discord({ type: 1 });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { type: 1 });
+
+  const noKey = await createFixture({ DISCORD_PUBLIC_KEY: "" });
+  assert.equal((await noKey.discord({ type: 1 })).status, 401);
+});
+
+test("Dev role is strictly required to trigger work or toggle controls, while Refresh stays read-only", async () => {
+  const { discord, storage } = await createFixture();
+  const nonDev = member("user-99", "spectator", ["other-role"]);
+
+  for (const payload of [
+    { type: 2, channel_id: "chan-1", member: nonDev, data: { name: "studio" } },
+    { type: 2, channel_id: "chan-1", member: nonDev, data: { name: "task", options: [{ name: "title", value: "Hack" }] } },
+    { type: 3, channel_id: "chan-1", member: nonDev, data: { custom_id: "panel:toggle_connect" } },
+    { type: 3, channel_id: "chan-1", member: nonDev, data: { custom_id: "panel:toggle_provider:claude" } },
+    { type: 3, channel_id: "chan-1", member: nonDev, data: { custom_id: "panel:new_task" } },
+    { type: 5, channel_id: "chan-1", member: nonDev, data: { custom_id: "modal:new_task", components: [] } },
+  ]) {
+    const res = await discord(payload);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.type, 4);
+    assert.equal(body.data.flags, 64);
+    assert.match(body.data.content, /Dev/);
+  }
+  assert.equal(storage.rows.size, 0);
+
+  // Refresh and How to Connect are read-only and allowed.
+  const refresh = await discord({ type: 3, channel_id: "chan-1", member: nonDev, data: { custom_id: "panel:refresh" } });
+  const refreshBody = await refresh.json();
+  assert.equal(refreshBody.type, 7);
+  assert.match(refreshBody.data.embeds[0].title, /Control Panel/);
+
+  const help = await (await discord({ type: 3, channel_id: "chan-1", member: nonDev, data: { custom_id: "panel:connect_help" } })).json();
+  assert.equal(help.type, 4);
+  assert.equal(help.data.flags, 64);
+  assert.match(help.data.embeds[0].title, /How to Connect/);
+  assert.match(help.data.embeds[0].fields[1].value, /spectator-studio/);
+  assert.match(help.data.embeds[0].fields[2].value, /https:\/\/studio\.example\/mcp/);
+
+  // Missing DISCORD_DEV_ROLE_ID fails closed.
+  const unconfigured = await createFixture({ DISCORD_DEV_ROLE_ID: "" });
+  const blocked = await (await unconfigured.discord({
+    type: 2, channel_id: "chan-1", member: member("u1", "alex", [DEV_ROLE]), data: { name: "task" },
+  })).json();
+  assert.equal(blocked.data.flags, 64);
+  assert.match(blocked.data.content, /DISCORD_DEV_ROLE_ID/);
+});
+
+test("Control panel buttons toggle connection and providers, and T3 heartbeats preserve Discord switches", async () => {
+  const discordCalls = [];
+  const { call, discord } = await createFixture({ DISCORD_BOT_TOKEN: "bot-secret" }, async (url, options) => {
+    discordCalls.push({ url, method: options.method, body: JSON.parse(options.body) });
+    return new Response(JSON.stringify({ id: "panel-msg-42" }), { status: 200 });
+  });
+
+  // Alex registers T3 Code studio with all 4 providers.
+  await call("register_studio", {
+    studioId: "alex-pc",
+    developer: "Alex",
+    discordUserId: "u-alex",
+    availableProviders: ["claude", "codex", "gemini", "grok"],
+  });
+
+  // Post the live Control Panel via /studio.
+  const postPanel = await (await discord({
+    type: 2, channel_id: "chan-ctrl", member: member("u-alex", "Alex"), data: { name: "studio" },
+  })).json();
+  assert.equal(postPanel.type, 4);
+  assert.equal(postPanel.data.flags, 64);
+  const postedPanel = discordCalls.find(c => c.method === "POST" && c.url.endsWith("/channels/chan-ctrl/messages"));
+  assert.ok(postedPanel);
+  assert.equal(postedPanel.body.components.length, 2);
+  assert.match(postedPanel.body.embeds[0].fields[0].value, /alex-pc/);
+
+  // Click Toggle Claude on the panel -> disables Claude for Alex's studio.
+  const toggled = await (await discord({
+    type: 3,
+    channel_id: "chan-ctrl",
+    message: { id: "panel-msg-42" },
+    member: member("u-alex", "Alex"),
+    data: { custom_id: "panel:toggle_provider:claude" },
+  })).json();
+  assert.equal(toggled.type, 7);
+  assert.match(toggled.data.embeds[0].description, /⛔ \*\*Claude\*\* \(0\)/);
+
+  // Subsequent T3 Code heartbeat must keep Claude OFF!
+  const afterHeartbeat = await call("register_studio", {
+    studioId: "alex-pc",
+    developer: "Alex",
+    availableProviders: ["claude", "codex", "gemini", "grok"],
+  });
+  assert.equal(afterHeartbeat.studio.providers.claude, false);
+  assert.equal(afterHeartbeat.studio.providers.codex, true);
+
+  // Open personal My Studio menu and disconnect via private button.
+  const myMenu = await (await discord({
+    type: 3, channel_id: "chan-ctrl", message: { id: "panel-msg-42" },
+    member: member("u-alex", "Alex"), data: { custom_id: "panel:my_status" },
+  })).json();
+  assert.equal(myMenu.type, 4);
+  assert.equal(myMenu.data.flags, 64);
+  const claudeBtn = myMenu.data.components[1].components.find(b => b.custom_id === "my:toggle_provider:claude");
+  assert.equal(claudeBtn.style, 4); // Red (OFF)
+
+  const disconnected = await (await discord({
+    type: 3, channel_id: "chan-ctrl", member: member("u-alex", "Alex"), data: { custom_id: "my:toggle_connect" },
+  })).json();
+  assert.equal(disconnected.type, 7);
+  assert.match(disconnected.data.content, /Disconnected/);
+  assert.equal((await call("list_studios")).studios[0].connected, false);
+  // Public panel was auto-refreshed via PATCH.
+  assert.ok(discordCalls.some(c => c.method === "PATCH" && c.url.endsWith("/channels/chan-ctrl/messages/panel-msg-42")));
+});
+
+test("Fair task scheduler balances work across connected studios, respects provider toggles, and re-routes on disconnect", async () => {
+  const { call, advance } = await createFixture();
+  await call("register_studio", { studioId: "alex-pc", developer: "Alex", availableProviders: ["claude", "codex"] });
+  await call("register_studio", { studioId: "sam-pc", developer: "Sam", availableProviders: ["claude", "codex", "grok"] });
+
+  // Task 1 -> alex-pc (alphabetical tiebreak when both have 0 completed).
+  const t1 = (await call("enqueue_task", { title: "Task 1", prompt: "Do 1", requestedBy: "Alex" })).task;
+  assert.equal(t1.assignedStudioId, "alex-pc");
+  assert.equal(t1.status, "assigned");
+  const claimed1 = await call("claim_next_task", { studioId: "alex-pc" });
+  assert.equal(claimed1.task.taskId, t1.taskId);
+  await call("update_task", { taskId: t1.taskId, author: "alex-pc", text: "Done!", status: "completed", resultSummary: "Merged PR #1" });
+
+  // Task 2 -> fairness picks sam-pc (0 completed vs Alex's 1 completed).
+  const t2 = (await call("enqueue_task", { title: "Task 2", prompt: "Do 2", requestedBy: "Alex" })).task;
+  assert.equal(t2.assignedStudioId, "sam-pc");
+
+  // Sam disconnects before claiming Task 2 -> auto re-routes to Alex!
+  await call("set_studio_controls", { studioId: "sam-pc", connected: false });
+  const tasksAfterDisconnect = (await call("list_tasks", { status: "open" })).tasks;
+  assert.equal(tasksAfterDisconnect[0].assignedStudioId, "alex-pc");
+
+  // Reconnect Sam, disable Claude on Alex, request a Claude task -> goes straight to Sam.
+  await call("set_studio_controls", { studioId: "sam-pc", connected: true });
+  await call("set_studio_controls", { studioId: "alex-pc", providers: { claude: false } });
+  const t3 = (await call("enqueue_task", {
+    title: "Claude design", prompt: "Design loot table", requestedBy: "Sam", requestedProvider: "claude",
+  })).task;
+  assert.equal(t3.assignedStudioId, "sam-pc");
+  assert.equal(t3.assignedProvider, "claude");
+
+  // Advance past heartbeat TTL -> studios go stale so new tasks stay queued.
+  advance(STUDIO_HEARTBEAT_TTL_MS + 1000);
+  const t4 = (await call("enqueue_task", { title: "Late night task", prompt: "Wait for someone", requestedBy: "Alex" })).task;
+  assert.equal(t4.status, "queued");
+  assert.equal(t4.assignedStudioId, null);
+});
+
+test("Two-way Discord task flow delivers human replies to T3 Code and posts AI updates back to Discord", async () => {
+  const discordPosts = [];
+  const { call, discord } = await createFixture({ DISCORD_BOT_TOKEN: "bot-secret" }, async (url, options) => {
+    discordPosts.push({ url, method: options.method, body: JSON.parse(options.body) });
+    return new Response(JSON.stringify({ id: "msg-99" }), { status: 200 });
+  });
+
+  await call("register_studio", { studioId: "sam-pc", developer: "Sam", discordUserId: "u-sam", availableProviders: ["claude"] });
+
+  // Human submits New Task modal in Discord.
+  const modalRes = await (await discord({
+    type: 5,
+    channel_id: "chan-work",
+    member: member("u-alex", "Alex"),
+    data: {
+      custom_id: "modal:new_task",
+      components: [
+        { type: 1, components: [{ custom_id: "title", value: "Toaster physics" }] },
+        { type: 1, components: [{ custom_id: "provider", value: "auto" }] },
+        { type: 1, components: [{ custom_id: "prompt", value: "Make the toaster bounce and spark." }] },
+      ],
+    },
+  })).json();
+  assert.equal(modalRes.type, 4);
+  assert.match(modalRes.data.embeds[0].title, /T-1: Toaster physics/);
+  assert.equal(modalRes.data.components[0].components[0].custom_id, "task:reply:T-1");
+
+  // Sam's T3 Code automatically claims T-1.
+  const claimed = await call("claim_next_task", { studioId: "sam-pc" });
+  assert.equal(claimed.task.taskId, "T-1");
+  assert.equal(claimed.task.status, "in_progress");
+
+  // Agent asks a question back to Discord.
+  await call("update_task", { taskId: "T-1", author: "sam-pc (claude)", text: "Should it also catch fire?" });
+  const agentMsg = discordPosts.find(p => p.method === "POST" && p.url.endsWith("/channels/chan-work/messages"));
+  assert.ok(agentMsg);
+  assert.match(agentMsg.body.content, /Update on T-1/);
+
+  // Human replies in Discord via Reply modal.
+  const replyRes = await (await discord({
+    type: 5,
+    channel_id: "chan-work",
+    member: member("u-alex", "Alex"),
+    data: {
+      custom_id: "modal:reply_task:T-1",
+      components: [{ type: 1, components: [{ custom_id: "message", value: "Yes, flames for 3 seconds!" }] }],
+    },
+  })).json();
+  assert.equal(replyRes.type, 4);
+  assert.match(replyRes.data.content, /Alex replied to T-1/);
+
+  // Sam's T3 Code polls and immediately receives Alex's Discord reply!
+  const poll = await call("claim_next_task", { studioId: "sam-pc" });
+  assert.equal(poll.task, null);
+  assert.equal(poll.activeTasksWithReplies.length, 1);
+  assert.equal(poll.activeTasksWithReplies[0].unreadReplies[0].text, "Yes, flames for 3 seconds!");
+
+  // Agent completes T-1 -> Discord receives the final result card with no Cancel/Reply buttons.
+  await call("update_task", {
+    taskId: "T-1", author: "sam-pc (claude)", text: "Added bouncing + 3s flames!",
+    status: "completed", resultSummary: "PR #21 ready — toaster bounces and flames for 3s",
+  });
+  const doneMsg = discordPosts.at(-1);
+  assert.match(doneMsg.body.content, /T-1 finished/);
+  assert.deepEqual(doneMsg.body.components, []);
+});
