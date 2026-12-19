@@ -10,6 +10,20 @@ const MAX_TASK_UPDATES = 30;
 const CHANNELS = ["general", "design", "architecture", "netcode", "assets", "reviews"];
 const ASSET_TYPES = ["3d_model", "concept_art", "texture", "screenshot", "ui", "audio"];
 const ASSET_STATUSES = ["pending", "approved", "changes_requested"];
+export const DESIGN_SECTIONS = [
+  { key: "engine", title: "⚙️ Engine & Tech Stack" },
+  { key: "art_style", title: "🎨 Art Style & Visual Direction" },
+  { key: "gameplay", title: "🎮 Core Gameplay Loop" },
+  { key: "audio", title: "🔊 Audio & Tone" },
+  { key: "rules", title: "📜 Hard Rules & Constraints" },
+];
+const DEFAULT_DESIGN_SECTIONS = {
+  engine: "Godot 4.7.2 (Standard Edition; never 4.8+). Jolt Physics at 60 Hz, server-authoritative ENet multiplayer (4 intended / 8 max players), typed GDScript everywhere, modular .tscn prefabs, .tres tuning resources, and .glb 3D assets.",
+  art_style: "Stylized, readable, playful co-op slapstick aesthetic. Clear silhouettes, chunky readable props, expressive characters (blue jumpsuits with back numbers & plain canvas sneakers), and warm readable lighting so valuable junk pops against rooms.",
+  gameplay: "Co-op physics comedy: friends grab, carry, throw, and accidentally drop valuable junk together while shouting at each other to hit the run quota (LOBBY -> IN_RUN -> SUMMARY -> LOBBY). Physics mishaps and bonks are core fun.",
+  audio: "Punchy, comedic physical Foley (heavy thuds, clatters, bonks, silly prop reactions) with a proximity-voice-friendly mix (keep ambient music light so friends can hear each other yelling).",
+  rules: "Never break scripts/verify-studio.ps1 -Strict. Lock .tscn/.tres/game/project.godot before editing. Never push directly to master—push finished work to task/t-X branches. Upload every visual/3D/audio asset to #asset-gallery.",
+};
 const TASK_STATUSES = ["queued", "assigned", "in_progress", "completed", "failed", "cancelled"];
 const TERMINAL_TASK_STATUSES = new Set(["completed", "failed", "cancelled"]);
 const PROVIDER_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -112,6 +126,7 @@ export const TOOLS = [
   tool("list_assets", "List published visual game assets and their review status (pending, approved, changes_requested).", {
     status: choice(...ASSET_STATUSES), assetType: choice(...ASSET_TYPES), taskId, limit: number(100, 25),
   }),
+  tool("get_design_doc", "Read the live Master Design Document (Engine, Art Style, Core Gameplay, Audio, Hard Rules) that all Friend Slop AI agents must strictly abide by."),
 ];
 
 export class HubError extends Error {
@@ -628,6 +643,15 @@ async function enqueueTask(tx, args, now) {
   return { task: latest, studioChanged: true, wakeups: newlyAssigned };
 }
 
+async function readDesignDoc(tx) {
+  const stored = await tx.get("design:doc");
+  return {
+    sections: { ...DEFAULT_DESIGN_SECTIONS, ...(stored?.sections ?? {}) },
+    updatedAt: stored?.updatedAt ?? null,
+    updatedBy: stored?.updatedBy ?? "Studio Default",
+  };
+}
+
 async function claimNextTask(tx, args, now) {
   const timestamp = new Date(now).toISOString();
   const key = "node:" + args.studioId;
@@ -687,9 +711,11 @@ async function claimNextTask(tx, args, now) {
     }
   }
 
+  const designDoc = claimedTask ? await readDesignDoc(tx) : null;
   const taskBranch = claimedTask ? ("task/" + claimedTask.taskId.toLowerCase()) : null;
   const workerInstructions = claimedTask
     ? [
+      "0. MANDATORY MASTER DESIGN DOC: Strictly abide by EVERY section of 'designDoc' returned alongside this task (Engine & Tech Stack, Art Style, Core Gameplay, Audio & Tone, Hard Rules). Never contradict it unless the human's task prompt explicitly overrides it.",
       "1. Post a brief starting update with studio_update_task and claim locks (studio_claim_lock) before editing .tscn/.tres/project.godot.",
       `2. Sync Git first: run 'git fetch origin'. If 'origin/${taskBranch}' already exists (e.g. a reopened/follow-up task), base your work on 'origin/${taskBranch}'; otherwise branch off 'origin/master' as '${taskBranch}'.`,
       "3. REQUIRED FOR ALL ASSETS: Whenever you create or modify concept art, screenshots, textures, UI, 3D models (.glb), or audio (.wav/.mp3/.ogg), ALWAYS upload them to the Discord Asset Gallery before marking the task completed using:",
@@ -704,6 +730,7 @@ async function claimNextTask(tx, args, now) {
   return {
     studio: summarizeStudio(currentStudio, now),
     task: claimedTask,
+    designDoc,
     workerInstructions,
     activeTasksWithReplies,
     studioChanged: Boolean(claimedTask),
@@ -928,6 +955,7 @@ async function execute(tx, name, args, now) {
     case "studio_list_tasks": return listTasks(tx, args, now);
     case "studio_post_asset_preview": return createAsset(tx, args, now);
     case "studio_list_assets": return listAssets(tx, args);
+    case "studio_get_design_doc": return { designDoc: await readDesignDoc(tx) };
   }
 }
 
@@ -1086,6 +1114,43 @@ export class StudioHub {
 
   async getPublicOrigin() {
     return this.storage.transaction(async tx => (await tx.get("discord:origin")) ?? null);
+  }
+
+  async getDesignDoc() {
+    return this.storage.transaction(tx => readDesignDoc(tx));
+  }
+
+  async updateDesignSection(sectionKey, content, updatedBy) {
+    if (!DESIGN_SECTIONS.some(s => s.key === sectionKey)) {
+      throw new HubError("Unknown design doc section: " + sectionKey);
+    }
+    const clean = String(content ?? "").trim();
+    if (!clean || clean.length > 1000) {
+      throw new HubError("Section text must be between 1 and 1000 characters");
+    }
+    const timestamp = new Date(this.now()).toISOString();
+    return this.storage.transaction(async tx => {
+      const current = await readDesignDoc(tx);
+      const next = {
+        sections: { ...current.sections, [sectionKey]: clean },
+        updatedAt: timestamp,
+        updatedBy: String(updatedBy ?? "Studio Dev").trim(),
+      };
+      await tx.put("design:doc", next);
+      return next;
+    });
+  }
+
+  async setDesignPanel(channelId, messageId) {
+    return this.storage.transaction(async tx => {
+      const panel = { channelId, messageId, updatedAt: new Date(this.now()).toISOString() };
+      await tx.put("discord:design_panel", panel);
+      return panel;
+    });
+  }
+
+  async getDesignPanel() {
+    return this.storage.transaction(async tx => (await tx.get("discord:design_panel")) ?? null);
   }
 
   async reviewAsset(assetId, { status, reviewedBy, notes = "" }) {

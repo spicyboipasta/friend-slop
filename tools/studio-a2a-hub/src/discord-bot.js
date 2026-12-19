@@ -1,5 +1,5 @@
 import { buildViewerUrl, inferMediaKind } from "./asset-viewer.js";
-import { KNOWN_PROVIDERS, summarizeStudio } from "./hub-core.js";
+import { DESIGN_SECTIONS, KNOWN_PROVIDERS, summarizeStudio } from "./hub-core.js";
 
 const DISCORD_API = "https://discord.com/api/v10";
 const EPHEMERAL_FLAG = 64;
@@ -331,6 +331,56 @@ export function renderAssetCardPayload(asset, { attachmentFilename = null, headi
     allowed_mentions: { parse: [] },
     embeds: [embed],
     components: [{ type: 1, components: buttons }],
+  };
+}
+
+export function renderDesignDocPayload(designDoc) {
+  const fields = DESIGN_SECTIONS.map(sec => ({
+    name: sec.title,
+    value: truncate(designDoc.sections?.[sec.key] ?? "*Not set yet*", 1000),
+  }));
+  const editButtons = DESIGN_SECTIONS.map(sec => ({
+    type: 2,
+    style: 2,
+    label: sec.title.replace(/^[^\s]+\s+/, "Edit ").slice(0, 26),
+    custom_id: `design:edit:${sec.key}`,
+  }));
+  return {
+    content: "",
+    allowed_mentions: { parse: [] },
+    embeds: [{
+      title: "📘 Friend Slop — Master Game Design Document",
+      color: 0x6366f1,
+      description: "**Source of truth for every connected AI studio.** All AI agents automatically receive and abide by these rules on every task. Devs can click any button below to update a section live!",
+      fields,
+      footer: { text: `Last updated by ${designDoc.updatedBy ?? "Studio Default"} · Dev role required to edit` },
+      timestamp: designDoc.updatedAt ?? new Date().toISOString(),
+    }],
+    components: [{ type: 1, components: editButtons }],
+  };
+}
+
+function editDesignSectionModal(sectionKey, currentValue) {
+  const sec = DESIGN_SECTIONS.find(s => s.key === sectionKey) ?? { key: sectionKey, title: sectionKey };
+  return {
+    type: 9,
+    data: {
+      custom_id: `modal:design_edit:${sec.key}`,
+      title: truncate(`Edit ${sec.title.replace(/^[^\s]+\s+/, "")}`, 45),
+      components: [{
+        type: 1,
+        components: [{
+          type: 4,
+          custom_id: "content",
+          label: "Rules & direction AIs must follow",
+          style: 2,
+          min_length: 2,
+          max_length: 1000,
+          required: true,
+          value: String(currentValue ?? "").slice(0, 1000),
+        }],
+      }],
+    },
   };
 }
 
@@ -914,6 +964,20 @@ export async function handleDiscordInteraction(request, hub, env, send) {
       return Response.json({ type: 4, data: payload });
     }
 
+    if (command === "design-doc") {
+      const designDoc = await hub.getDesignDoc();
+      const payload = renderDesignDocPayload(designDoc);
+      if (env.DISCORD_BOT_TOKEN && channelId) {
+        const posted = await discordRest(env, send, "POST", `/channels/${channelId}/messages`, payload);
+        if (posted.ok && posted.data?.id) {
+          await hub.setDesignPanel(channelId, posted.data.id);
+          await discordRest(env, send, "PUT", `/channels/${channelId}/pins/${posted.data.id}`).catch(() => {});
+          return Response.json(ephemeral("📘 Posted & pinned the live Master Design Document below! Every AI studio automatically follows it."));
+        }
+      }
+      return Response.json({ type: 4, data: payload });
+    }
+
     if (command === "gallery") {
       const galleryUrl = buildViewerUrl(origin, env);
       if (!galleryUrl) return Response.json(ephemeral("Viewer link is unavailable (STUDIO_API_TOKEN not set)."));
@@ -1192,6 +1256,15 @@ export async function handleDiscordInteraction(request, hub, env, send) {
       }
     }
 
+    if (customId.startsWith("design:edit:")) {
+      const sectionKey = customId.slice("design:edit:".length);
+      if (channelId && interaction.message?.id) {
+        await hub.setDesignPanel(channelId, interaction.message.id);
+      }
+      const designDoc = await hub.getDesignDoc();
+      return Response.json(editDesignSectionModal(sectionKey, designDoc.sections?.[sectionKey] ?? ""));
+    }
+
     if (customId.startsWith("asset:approve:")) {
       const assetId = customId.slice("asset:approve:".length);
       try {
@@ -1243,6 +1316,28 @@ export async function handleDiscordInteraction(request, hub, env, send) {
         return Response.json({ type: 4, data: renderTaskCardPayload(task, `📥 **New studio task created (${task.taskId})**`) });
       } catch (err) {
         return Response.json(ephemeral(`⚠️ Could not create task: ${err.message}`));
+      }
+    }
+
+    if (customId.startsWith("modal:design_edit:")) {
+      const sectionKey = customId.slice("modal:design_edit:".length);
+      try {
+        const updated = await hub.updateDesignSection(sectionKey, fields.content, actor.displayName);
+        const panel = await hub.getDesignPanel();
+        if (panel?.channelId && panel?.messageId) {
+          await discordRest(env, send, "PATCH", `/channels/${panel.channelId}/messages/${panel.messageId}`, renderDesignDocPayload(updated));
+        }
+        const channels = await hub.getChannels();
+        const sec = DESIGN_SECTIONS.find(s => s.key === sectionKey);
+        if (channels.chatter) {
+          await discordRest(env, send, "POST", `/channels/${channels.chatter}/messages`, {
+            content: `📘 **${actor.displayName}** updated the Master Design Document (**${sec?.title ?? sectionKey}**) — all AI studios will automatically follow this on their next task!`,
+            allowed_mentions: { parse: [] },
+          });
+        }
+        return Response.json(ephemeral(`✅ Updated **${sec?.title ?? sectionKey}** in the Master Design Document! All connected AI studios now follow it automatically.`));
+      } catch (err) {
+        return Response.json(ephemeral(`⚠️ Could not update design doc: ${err.message}`));
       }
     }
 

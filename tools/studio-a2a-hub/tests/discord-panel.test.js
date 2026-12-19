@@ -604,3 +604,50 @@ test("Interactive Asset Viewer serves signed 3D (.glb), audio (.wav), drawable c
   assert.match(galHtml, /Interactive Asset Gallery/);
   assert.match(galHtml, /Moose 3D Model/);
 });
+
+test("Master Design Document can be edited from Discord and is automatically injected into studio_claim_next_task", async () => {
+  const calls = [];
+  const { call, discord } = await createFixture({ DISCORD_BOT_TOKEN: "bot-secret" }, async (url, options) => {
+    calls.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : null });
+    return new Response(JSON.stringify({ id: "msg-design-1" }), { status: 200 });
+  });
+
+  await call("register_studio", { studioId: "pasta-studio", developer: "Pasta", availableProviders: ["claude"] });
+  await discord({ type: 2, channel_id: "ch-chatter", member: member("u1", "Pasta"), data: { name: "set-channel", options: [{ name: "role", value: "chatter" }] } });
+
+  // Post & pin the Master Design Doc via /design-doc.
+  const posted = await (await discord({
+    type: 2, channel_id: "ch-bible", member: member("u1", "Pasta"), data: { name: "design-doc" },
+  })).json();
+  assert.equal(posted.type, 4);
+  assert.equal(posted.data.flags, 64);
+  assert.ok(calls.some(c => c.method === "PUT" && c.url.endsWith("/channels/ch-bible/pins/msg-design-1")));
+
+  // Click Edit Art Style -> opens pre-filled modal obeying 45-char limits.
+  const modal = await (await discord({
+    type: 3, channel_id: "ch-bible", message: { id: "msg-design-1" },
+    member: member("u1", "Pasta"), data: { custom_id: "design:edit:art_style" },
+  })).json();
+  assert.equal(modal.type, 9);
+  assert.ok(modal.data.title.length <= 45);
+  assert.ok(modal.data.components[0].components[0].value.length > 10);
+
+  // Submit new Art Style -> patches pinned doc, announces in #ai-chatter, and injects into claimed tasks!
+  const edited = await (await discord({
+    type: 5, channel_id: "ch-bible", member: member("u1", "Pasta"),
+    data: { custom_id: "modal:design_edit:art_style", components: [{ type: 1, components: [{ custom_id: "content", value: "PS1 low-poly chunky comedy with bold cel outlines." }] }] },
+  })).json();
+  assert.equal(edited.type, 4);
+  assert.match(edited.data.content, /Updated/);
+  assert.ok(calls.some(c => c.method === "PATCH" && c.url.endsWith("/channels/ch-bible/messages/msg-design-1")));
+  assert.ok(calls.some(c => c.method === "POST" && c.url.endsWith("/channels/ch-chatter/messages") && c.body.content.includes("Master Design Document")));
+
+  const readDoc = await call("get_design_doc");
+  assert.equal(readDoc.designDoc.sections.art_style, "PS1 low-poly chunky comedy with bold cel outlines.");
+
+  // Next claimed task automatically carries the live updated Master Design Doc!
+  await call("enqueue_task", { title: "New prop", prompt: "Build a funny lamp", requestedBy: "Pasta" });
+  const claimed = await call("claim_next_task", { studioId: "pasta-studio" });
+  assert.equal(claimed.designDoc.sections.art_style, "PS1 low-poly chunky comedy with bold cel outlines.");
+  assert.match(claimed.workerInstructions, /MANDATORY MASTER DESIGN DOC/);
+});

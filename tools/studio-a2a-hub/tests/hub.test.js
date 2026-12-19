@@ -127,7 +127,7 @@ test("MCP negotiation, initialized, ping, response handling and tool schemas", a
   assert.equal((await rpc({ jsonrpc: "2.0", id: 0, result: {} })).status, 202);
   const [ping, list] = await (await rpc([notification, rpcMessage("ping", {}, 0), rpcMessage("tools/list")])).json();
   assert.deepEqual(ping, { jsonrpc: "2.0", id: 0, result: {} });
-  assert.equal(new Set(list.result.tools.map(t => t.name)).size, 23);
+  assert.equal(new Set(list.result.tools.map(t => t.name)).size, 24);
   for (const { name, description, inputSchema } of list.result.tools) {
     assert.match(name, /^studio_/);
     assert.ok(description);

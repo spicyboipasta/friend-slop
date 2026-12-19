@@ -10,6 +10,7 @@ import {
   applyAssetRevision,
   handleDiscordInteraction,
   publishAssetPreview,
+  renderDesignDocPayload,
   renderPanelPayload,
   syncDiscordAfterCommit,
 } from "./discord-bot.js";
@@ -106,6 +107,7 @@ const routes = new Map([
   ["/api/v1/studios", { GET: "studio_list_studios", POST: "studio_register_studio", PATCH: "studio_set_studio_controls", DELETE: "studio_remove_studio" }],
   ["/api/v1/tasks", { GET: "studio_list_tasks", POST: "studio_enqueue_task", PATCH: "studio_update_task" }],
   ["/api/v1/assets", { GET: "studio_list_assets", POST: "studio_post_asset_preview" }],
+  ["/api/v1/design-doc", { GET: "studio_get_design_doc" }],
 ]);
 
 function detectMime(file) {
@@ -236,7 +238,31 @@ async function handleDiscordSetup(request, hub, env, origin) {
       }
     }
   }
-  return json({ ok: true, channels: await hub.getChannels(), panel });
+  let designPanel = null;
+  if (typeof body.designChannelId === "string" && body.designChannelId.trim() && env.DISCORD_BOT_TOKEN) {
+    const channelId = body.designChannelId.trim();
+    const designDoc = await hub.getDesignDoc();
+    const payload = renderDesignDocPayload(designDoc);
+    const send = hub.fetch;
+    const res = await send(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const posted = await res.json();
+      if (posted?.id) {
+        designPanel = await hub.setDesignPanel(channelId, posted.id);
+        await send(`https://discord.com/api/v10/channels/${channelId}/pins/${posted.id}`, {
+          method: "PUT",
+          redirect: "manual",
+          headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}` },
+        }).catch(() => {});
+      }
+    }
+  }
+  return json({ ok: true, channels: await hub.getChannels(), panel, designPanel });
 }
 
 async function streamAssetMedia(asset, variant, hub, env) {

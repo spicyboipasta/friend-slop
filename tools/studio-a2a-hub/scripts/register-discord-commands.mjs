@@ -18,6 +18,10 @@ const commands = [
     description: "Post the live AI Studio Control Panel with Connect and Provider toggle buttons",
   },
   {
+    name: "design-doc",
+    description: "Post & pin the Master Game Design Document that all AI studios abide by (Dev role)",
+  },
+  {
     name: "gallery",
     description: "Get a private link to the interactive 3D / Drawable Art / Audio Asset Gallery",
   },
