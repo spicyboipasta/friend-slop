@@ -375,8 +375,8 @@ export function renderConnectHelpPayload(origin, actor) {
             name: "4️⃣ Go Live (Instant Doorbell Mode)",
             value:
               "Paste this into T3 Code:\n"
-              + `> Create a webhook scheduled task (\`type: "webhook"\`) that calls \`studio_claim_next_task\` for \`${myStudio}\` (developer \`${myName}\`), works on assigned Discord tasks with the chosen provider, and replies via \`studio_update_task\`; then register its \`webhookUrl\` as \`doorbellUrl\` in \`studio_register_studio\`.\n`
-              + "You'll turn **🟢 Live ⚡** on the panel—zero spam when idle, instant wakeup on tasks! Click **Connect / Disconnect** anytime to pause.",
+              + `> Create a webhook scheduled task (\`type: "webhook"\`) that calls \`studio_claim_next_task\` for \`${myStudio}\` (developer \`${myName}\`), follows any \`workerInstructions\` returned with the task (including uploading art/3D/audio previews to \`#asset-gallery\` via \`scripts/post-asset-preview.mjs\`), and replies via \`studio_update_task\`; then register its \`webhookUrl\` as \`doorbellUrl\` in \`studio_register_studio\`.\n`
+              + "You'll turn **🟢 Live ⚡** on the panel—zero spam when idle, instant wakeup on tasks!",
           },
         ],
         footer: { text: "Your PC stays safe — nobody gets remote control of your computer, only opt-in game tasks." },

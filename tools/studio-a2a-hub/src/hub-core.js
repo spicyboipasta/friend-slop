@@ -687,9 +687,22 @@ async function claimNextTask(tx, args, now) {
     }
   }
 
+  const workerInstructions = claimedTask
+    ? [
+      "1. Post a brief starting update with studio_update_task and claim locks (studio_claim_lock) before editing .tscn/.tres/project.godot.",
+      "2. Pull latest origin/master before editing so you have the latest scripts/post-asset-preview.mjs and game files.",
+      "3. REQUIRED FOR ALL ASSETS: Whenever you create or modify concept art, screenshots, textures, UI, 3D models (.glb), or audio (.wav/.mp3/.ogg), ALWAYS upload them to the Discord Asset Gallery before marking the task completed using:",
+      `   node scripts/post-asset-preview.mjs --file <path> [--preview <thumb.png>] --title "<Title>" --author "${currentStudio.developer} (${claimedTask.assignedProvider})" --type <concept_art|3d_model|screenshot|texture|ui|audio> --task ${claimedTask.taskId} --repo-path <repo-relative-path>`,
+      "   (For concept art/2D designs, ALWAYS export/upload a .png/.jpg/.webp image—never SVG-only—so humans can see it in #asset-gallery and draw redline feedback on it! For Godot scenes, capture a PNG via: godot --path game --script res://tools/capture_preview.gd -- --scene res://... --out preview.png)",
+      "4. If the task includes an 'Annotated redline sketch image: https://...' URL, download and visually inspect that sketch before editing!",
+      "5. Finish by calling studio_update_task with status='completed' and a concise plain-English resultSummary.",
+    ].join("\n")
+    : null;
+
   return {
     studio: summarizeStudio(currentStudio, now),
     task: claimedTask,
+    workerInstructions,
     activeTasksWithReplies,
     studioChanged: Boolean(claimedTask),
   };
