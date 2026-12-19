@@ -252,6 +252,22 @@ export function renderTaskCardPayload(task, heading = null) {
     fields.push({ name: `Latest Update (${latestUpdate.author})`, value: truncate(latestUpdate.text, 1000) });
   }
   const open = !["completed", "failed", "cancelled"].includes(task.status);
+  const components = open
+    ? [{
+      type: 1,
+      components: [
+        { type: 2, style: 1, label: `Reply to ${task.taskId}`, custom_id: `task:reply:${task.taskId}` },
+        { type: 2, style: 4, label: "Cancel Task", custom_id: `task:cancel:${task.taskId}` },
+      ],
+    }]
+    : (task.status === "cancelled"
+      ? []
+      : [{
+        type: 1,
+        components: [
+          { type: 2, style: 2, label: `🔄 Reopen ${task.taskId}`, custom_id: `task:reopen:${task.taskId}` },
+        ],
+      }]);
   return {
     content: heading ?? "",
     allowed_mentions: { parse: [] },
@@ -262,13 +278,7 @@ export function renderTaskCardPayload(task, heading = null) {
       fields,
       timestamp: task.updatedAt,
     }],
-    components: open ? [{
-      type: 1,
-      components: [
-        { type: 2, style: 1, label: `Reply to ${task.taskId}`, custom_id: `task:reply:${task.taskId}` },
-        { type: 2, style: 4, label: "Cancel Task", custom_id: `task:cancel:${task.taskId}` },
-      ],
-    }] : [],
+    components,
   };
 }
 
@@ -443,6 +453,29 @@ function replyTaskModal(taskId) {
           max_length: 2000,
           required: true,
           placeholder: "Give feedback, answer a question, or adjust the task...",
+        }],
+      }],
+    },
+  };
+}
+
+function reopenTaskModal(taskId) {
+  return {
+    type: 9,
+    data: {
+      custom_id: `modal:reopen_task:${taskId}`,
+      title: `Reopen ${taskId}`,
+      components: [{
+        type: 1,
+        components: [{
+          type: 4,
+          custom_id: "message",
+          label: "What should the AI change or add?",
+          style: 2,
+          min_length: 2,
+          max_length: 2000,
+          required: true,
+          placeholder: "Describe the tweak, bug, or follow-up work...",
         }],
       }],
     },
@@ -784,27 +817,44 @@ export async function syncDiscordAfterCommit({ name, args, result, hub }, env, s
     return;
   }
 
-  // Post AI task updates into the task's dedicated thread (or fallback channel) and rename finished threads.
+  // Post AI task updates into the task's dedicated thread, update main #tasks card, and auto-archive when finished!
   if (name === "studio_update_task" && result.task && !args.fromHuman) {
-    const targetChannel = result.task.discordThreadId ?? result.task.discordChannelId;
+    const task = result.task;
+    const isTerminal = ["completed", "cancelled", "failed"].includes(task.status);
+    const heading = task.status === "completed"
+      ? `✅ **${task.taskId} finished** by \`${task.assignedStudioId ?? result.update.author}\``
+      : (task.status === "failed"
+        ? `❌ **${task.taskId} hit an error**`
+        : `💬 **Update on ${task.taskId}** from **${result.update.author}**`);
+
+    const targetChannel = task.discordThreadId ?? task.discordChannelId;
     if (targetChannel) {
-      const heading = result.task.status === "completed"
-        ? `✅ **${result.task.taskId} finished** by \`${result.task.assignedStudioId ?? result.update.author}\``
-        : (result.task.status === "failed"
-          ? `❌ **${result.task.taskId} hit an error**`
-          : `💬 **Update on ${result.task.taskId}** from **${result.update.author}**`);
       await discordRest(
         env,
         send,
         "POST",
         `/channels/${targetChannel}/messages`,
-        renderTaskCardPayload(result.task, heading),
+        renderTaskCardPayload(task, heading),
       );
     }
-    if (result.task.discordThreadId && ["completed", "cancelled", "failed"].includes(result.task.status)) {
-      const prefix = result.task.status === "completed" ? "✅" : (result.task.status === "failed" ? "❌" : "🛑");
-      await discordRest(env, send, "PATCH", `/channels/${result.task.discordThreadId}`, {
-        name: truncate(`${prefix} ${result.task.taskId} · ${result.task.title}`, 100),
+
+    // Keep the main task card in #tasks up-to-date too!
+    if (task.discordChannelId && task.discordMessageId) {
+      await discordRest(
+        env,
+        send,
+        "PATCH",
+        `/channels/${task.discordChannelId}/messages/${task.discordMessageId}`,
+        renderTaskCardPayload(task, heading),
+      );
+    }
+
+    // Archive finished/cancelled/failed threads LAST so the final post doesn't re-open them.
+    if (task.discordThreadId && isTerminal) {
+      const prefix = task.status === "completed" ? "✅" : (task.status === "failed" ? "❌" : "🛑");
+      await discordRest(env, send, "PATCH", `/channels/${task.discordThreadId}`, {
+        name: truncate(`${prefix} ${task.taskId} · ${task.title}`, 100),
+        archived: true,
       });
     }
   }
@@ -877,6 +927,50 @@ export async function handleDiscordInteraction(request, hub, env, send) {
           }],
         },
       });
+    }
+
+    if (command === "cleanup-tasks") {
+      const opts = commandOptions(interaction);
+      const deleteCancelled = Boolean(opts.delete_cancelled);
+      const all = await hub.listAllTasks();
+      let archived = 0;
+      let deleted = 0;
+      for (const task of all) {
+        if (!["completed", "failed", "cancelled"].includes(task.status)) continue;
+        if (deleteCancelled && task.status === "cancelled") {
+          if (task.discordThreadId) {
+            await discordRest(env, send, "DELETE", `/channels/${task.discordThreadId}`);
+          }
+          if (task.discordChannelId && task.discordMessageId) {
+            const del = await discordRest(env, send, "DELETE", `/channels/${task.discordChannelId}/messages/${task.discordMessageId}`);
+            if (del.ok) deleted++;
+          }
+          continue;
+        }
+        if (task.discordChannelId && task.discordMessageId) {
+          const prefix = task.status === "completed" ? "✅" : (task.status === "failed" ? "❌" : "🛑");
+          await discordRest(
+            env,
+            send,
+            "PATCH",
+            `/channels/${task.discordChannelId}/messages/${task.discordMessageId}`,
+            renderTaskCardPayload(task, `${prefix} **${task.taskId} ${task.status}**`),
+          );
+        }
+        if (task.discordThreadId) {
+          const prefix = task.status === "completed" ? "✅" : (task.status === "failed" ? "❌" : "🛑");
+          const res = await discordRest(env, send, "PATCH", `/channels/${task.discordThreadId}`, {
+            name: truncate(`${prefix} ${task.taskId} · ${task.title}`, 100),
+            archived: true,
+          });
+          if (res.ok) archived++;
+        }
+      }
+      await refreshPinnedPanel(hub, env, send);
+      const summary = deleteCancelled
+        ? `🧹 Archived **${archived}** finished thread(s) and deleted **${deleted}** cancelled test task(s).`
+        : `🧹 Archived **${archived}** finished task thread(s) and updated their cards in #tasks!`;
+      return Response.json(ephemeral(summary));
     }
 
     if (command === "set-channel") {
@@ -1065,6 +1159,11 @@ export async function handleDiscordInteraction(request, hub, env, send) {
       return Response.json(replyTaskModal(taskId));
     }
 
+    if (customId.startsWith("task:reopen:")) {
+      const taskId = customId.slice("task:reopen:".length);
+      return Response.json(reopenTaskModal(taskId));
+    }
+
     if (customId.startsWith("task:cancel:")) {
       const taskId = customId.slice("task:cancel:".length);
       try {
@@ -1075,12 +1174,17 @@ export async function handleDiscordInteraction(request, hub, env, send) {
           status: "cancelled",
           fromHuman: true,
         });
+        const cancelledPayload = renderTaskCardPayload(task, `🛑 **${task.taskId} cancelled by ${actor.displayName}**`);
+        if (task.discordChannelId && task.discordMessageId && interaction.message?.id !== task.discordMessageId) {
+          await discordRest(env, send, "PATCH", `/channels/${task.discordChannelId}/messages/${task.discordMessageId}`, cancelledPayload);
+        }
         if (task.discordThreadId) {
           await discordRest(env, send, "PATCH", `/channels/${task.discordThreadId}`, {
             name: truncate(`🛑 ${task.taskId} · ${task.title}`, 100),
+            archived: true,
           });
         }
-        return Response.json({ type: 7, data: renderTaskCardPayload(task, `🛑 **${task.taskId} cancelled by ${actor.displayName}**`) });
+        return Response.json({ type: 7, data: cancelledPayload });
       } catch (err) {
         return Response.json(ephemeral(`⚠️ ${err.message}`));
       }
@@ -1137,6 +1241,29 @@ export async function handleDiscordInteraction(request, hub, env, send) {
         return Response.json({ type: 4, data: renderTaskCardPayload(task, `📥 **New studio task created (${task.taskId})**`) });
       } catch (err) {
         return Response.json(ephemeral(`⚠️ Could not create task: ${err.message}`));
+      }
+    }
+
+    if (customId.startsWith("modal:reopen_task:")) {
+      const taskId = customId.slice("modal:reopen_task:".length);
+      try {
+        const task = await hub.reopenTask(taskId, { author: actor.displayName, text: fields.message });
+        const reopenedPayload = renderTaskCardPayload(task, `🔄 **${task.taskId} reopened by ${actor.displayName}**`);
+        if (task.discordThreadId) {
+          await discordRest(env, send, "PATCH", `/channels/${task.discordThreadId}`, {
+            name: truncate(`${task.taskId} · ${task.title}`, 100),
+            archived: false,
+          });
+          await discordRest(env, send, "POST", `/channels/${task.discordThreadId}/messages`, reopenedPayload);
+        }
+        if (task.discordChannelId && task.discordMessageId) {
+          await discordRest(env, send, "PATCH", `/channels/${task.discordChannelId}/messages/${task.discordMessageId}`, reopenedPayload);
+        }
+        await refreshPinnedPanel(hub, env, send);
+        const dest = task.discordThreadId ? `<#${task.discordThreadId}>` : `**${task.taskId}**`;
+        return Response.json(ephemeral(`🔄 Reopened ${dest} and rang the studio doorbell!`));
+      } catch (err) {
+        return Response.json(ephemeral(`⚠️ Could not reopen task: ${err.message}`));
       }
     }
 

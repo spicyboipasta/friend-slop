@@ -339,17 +339,41 @@ test("Two-way Discord task flow delivers human replies to T3 Code and posts AI u
   assert.equal(poll.activeTasksWithReplies.length, 1);
   assert.equal(poll.activeTasksWithReplies[0].unreadReplies[0].text, "Yes, flames for 3 seconds!");
 
-  // Agent completes T-1 -> Discord receives the final result card in the thread AND renames thread with ✅!
+  // Agent completes T-1 -> posts final result in thread, updates main #tasks card with Reopen button, AND auto-archives thread!
   await call("update_task", {
     taskId: "T-1", author: "sam-pc (claude)", text: "Added bouncing + 3s flames!",
     status: "completed", resultSummary: "PR #21 ready — toaster bounces and flames for 3s",
   });
   const doneMsg = discordPosts.find(p => p.method === "POST" && p.body?.content?.includes("T-1 finished"));
   assert.ok(doneMsg);
-  assert.deepEqual(doneMsg.body.components, []);
-  const renamedThread = discordPosts.find(p => p.method === "PATCH" && p.url.endsWith("/channels/msg-99"));
-  assert.ok(renamedThread);
-  assert.match(renamedThread.body.name, /^✅ T-1/);
+  assert.equal(doneMsg.body.components[0].components[0].custom_id, "task:reopen:T-1");
+  const patchedMainCard = discordPosts.find(p => p.method === "PATCH" && p.url.endsWith("/channels/chan-work/messages/msg-99"));
+  assert.ok(patchedMainCard);
+  const archivedThread = discordPosts.find(p => p.method === "PATCH" && p.url.endsWith("/channels/msg-99"));
+  assert.ok(archivedThread);
+  assert.match(archivedThread.body.name, /^✅ T-1/);
+  assert.equal(archivedThread.body.archived, true);
+
+  // Human clicks Reopen on finished T-1 -> unarchives thread and re-assigns!
+  const reopenModal = await (await discord({
+    type: 3, channel_id: "chan-work", member: member("u-alex", "Alex"), data: { custom_id: "task:reopen:T-1" },
+  })).json();
+  assert.equal(reopenModal.type, 9);
+  const reopenRes = await (await discord({
+    type: 5, channel_id: "chan-work", member: member("u-alex", "Alex"),
+    data: { custom_id: "modal:reopen_task:T-1", components: [{ type: 1, components: [{ custom_id: "message", value: "Make flames blue!" }] }] },
+  })).json();
+  assert.equal(reopenRes.type, 4);
+  assert.match(reopenRes.data.content, /Reopened/);
+  assert.ok(discordPosts.some(p => p.method === "PATCH" && p.url.endsWith("/channels/msg-99") && p.body.archived === false));
+
+  // /cleanup-tasks sweeps finished threads cleanly.
+  const cleanRes = await (await discord({
+    type: 2, channel_id: "chan-work", member: member("u-alex", "Alex"),
+    data: { name: "cleanup-tasks", options: [{ name: "delete_cancelled", value: true }] },
+  })).json();
+  assert.equal(cleanRes.type, 4);
+  assert.match(cleanRes.data.content, /Archived/);
 });
 
 test("Instant Doorbell Mode validates T3 relay URLs, hides secret hook tokens, stays live without polling, and rings on task + reply", async () => {

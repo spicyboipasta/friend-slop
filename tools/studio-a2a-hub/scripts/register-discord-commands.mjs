@@ -22,6 +22,18 @@ const commands = [
     description: "Get a private link to the interactive 3D / Drawable Art / Audio Asset Gallery",
   },
   {
+    name: "cleanup-tasks",
+    description: "Archive finished task threads and optionally delete cancelled test tasks (Dev role)",
+    options: [
+      {
+        name: "delete_cancelled",
+        description: "Also delete cancelled test task messages/threads",
+        type: 5,
+        required: false,
+      },
+    ],
+  },
+  {
     name: "set-channel",
     description: "Route Tasks, Asset Gallery previews, or AI Chatter to this Discord channel (Dev role)",
     options: [

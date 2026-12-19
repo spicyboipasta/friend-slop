@@ -1097,6 +1097,45 @@ export class StudioHub {
     return this.storage.transaction(tx => tx.get("task:" + taskId));
   }
 
+  async listAllTasks() {
+    return this.storage.transaction(tx => list(tx, "task:"));
+  }
+
+  async reopenTask(taskId, { author, text }) {
+    const now = this.now();
+    const timestamp = new Date(now).toISOString();
+    const outcome = await this.storage.transaction(async tx => {
+      const key = "task:" + taskId;
+      const task = await tx.get(key);
+      if (!task) throw new HubError("Unknown task", 404);
+      const seq = (task.updateSeq ?? 0) + 1;
+      task.updateSeq = seq;
+      const entry = {
+        seq,
+        author: String(author ?? "Studio Dev").trim(),
+        text: String(text ?? "").trim(),
+        timestamp,
+        fromHuman: true,
+      };
+      task.updates = [...(task.updates ?? []).slice(-(MAX_TASK_UPDATES - 1)), entry];
+      task.status = "queued";
+      task.assignedStudioId = null;
+      task.assignedProvider = null;
+      task.assignedAt = null;
+      task.startedAt = null;
+      task.completedAt = null;
+      task.updatedAt = timestamp;
+      await tx.put(key, task);
+      const { tasks, newlyAssigned } = await reconcileAndRoute(tx, now);
+      const latest = tasks.find(item => item.taskId === taskId) ?? task;
+      return { task: latest, wakeups: newlyAssigned };
+    });
+    if (outcome.wakeups.length > 0) {
+      await this.ringDoorbells(outcome.wakeups);
+    }
+    return outcome.task;
+  }
+
   async getAsset(assetId) {
     return this.storage.transaction(tx => tx.get("asset:" + assetId));
   }
