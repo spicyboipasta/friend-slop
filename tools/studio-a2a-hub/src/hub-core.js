@@ -72,14 +72,16 @@ export const TOOLS = [
   tool("list_reviews", "List peer reviews, optionally filtered by status, targetReviewer, and limit (default 50).", {
     status: choice("pending", "completed"), targetReviewer: reviewer, limit: number(100, 50),
   }),
-  tool("register_studio", "Register or heartbeat a live T3 Code studio node and its available AI providers. Preserves Discord toggle switches unless explicitly overridden.", {
+  tool("register_studio", "Register or heartbeat a live T3 Code studio node and its available AI providers. Preserves Discord toggle switches unless explicitly overridden. Pass doorbellUrl (T3 webhook URL) for instant zero-poll wakeups.", {
     studioId, developer, availableProviders: strings(16, 32), discordUserId: string(64),
     connected: bool(), maxConcurrentTasks: number(8, 1), status: string(256),
+    doorbellUrl: string(512), clearDoorbell: bool(),
   }, ["studioId", "developer"]),
   tool("list_studios", "List connected and offline T3 Code studios, enabled providers per studio, fairness scores, and next-up studio."),
   tool("set_studio_controls", "Connect/disconnect a studio or toggle specific AI providers on/off. Re-routes unstarted tasks if a studio disconnects or disables a provider.", {
     studioId, developer, discordUserId: string(64), connected: bool(), toggleConnected: bool(),
     providers: { type: "object" }, toggleProvider: provider, maxConcurrentTasks: number(8, 1), status: string(256),
+    doorbellUrl: string(512), clearDoorbell: bool(),
   }, ["studioId"]),
   tool("remove_studio", "Remove a studio node from the control panel and re-route any unstarted tasks it held.", {
     studioId,
@@ -171,8 +173,23 @@ export function normalizeProvider(raw) {
   return clean;
 }
 
+export function validateDoorbellUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw ?? "").trim());
+  } catch {
+    throw new HubError("Invalid doorbellUrl");
+  }
+  if (parsed.origin !== "https://relay.t3.codes" || !/^\/v1\/hooks\/[^/\s]+\/[^/\s]+\/[^/\s]+$/.test(parsed.pathname)) {
+    throw new HubError("doorbellUrl must be an https://relay.t3.codes/v1/hooks/... T3 webhook URL");
+  }
+  return parsed.href;
+}
+
 export function isStudioLive(studio, now) {
-  if (!studio?.connected || !studio.lastHeartbeatAt) return false;
+  if (!studio?.connected) return false;
+  if (studio.hasDoorbell) return true;
+  if (!studio.lastHeartbeatAt) return false;
   const age = now - Date.parse(studio.lastHeartbeatAt);
   return Number.isFinite(age) && age <= STUDIO_HEARTBEAT_TTL_MS;
 }
@@ -182,6 +199,7 @@ export function summarizeStudio(studio, now) {
   const enabledProviders = Object.entries(providers).filter(([, on]) => on).map(([name]) => name).sort();
   return {
     ...studio,
+    hasDoorbell: Boolean(studio.hasDoorbell),
     live: isStudioLive(studio, now),
     enabledProviders,
   };
@@ -297,6 +315,7 @@ async function reconcileAndRoute(tx, now) {
     .filter(entry => entry.task.status === "queued")
     .sort((a, b) => a.task.createdAt.localeCompare(b.task.createdAt));
 
+  const newlyAssigned = [];
   for (const entry of queued) {
     const pick = pickFairestStudio([...studioMap.values()].map(item => item.studio), entry.task.requestedProvider, now);
     if (!pick) continue;
@@ -311,6 +330,13 @@ async function reconcileAndRoute(tx, now) {
     target.studio.activeTaskIds = [...(target.studio.activeTaskIds ?? []), entry.task.taskId];
     target.studio.lastAssignedAt = timestamp;
     target.dirty = true;
+    newlyAssigned.push({
+      event: "task_assigned",
+      studioId: target.studio.studioId,
+      taskId: entry.task.taskId,
+      title: entry.task.title,
+      assignedProvider: pick.chosenProvider,
+    });
   }
 
   for (const entry of studioMap.values()) {
@@ -323,6 +349,7 @@ async function reconcileAndRoute(tx, now) {
   return {
     studios: [...studioMap.values()].map(entry => entry.studio),
     tasks: taskEntries.map(entry => entry.task),
+    newlyAssigned,
   };
 }
 
@@ -458,12 +485,23 @@ async function save(tx, prefix, id, record, exists, limit = 100) {
 async function registerStudio(tx, args, now) {
   const timestamp = new Date(now).toISOString();
   const key = "node:" + args.studioId;
+  const doorbellKey = "doorbell:" + args.studioId;
   const previous = await tx.get(key);
+  let hasDoorbell = Boolean(previous?.hasDoorbell);
+  if (args.clearDoorbell) {
+    await tx.delete(doorbellKey);
+    hasDoorbell = false;
+  } else if (args.doorbellUrl) {
+    const validUrl = validateDoorbellUrl(args.doorbellUrl);
+    await tx.put(doorbellKey, { url: validUrl, updatedAt: timestamp });
+    hasDoorbell = true;
+  }
   const studio = {
     studioId: args.studioId,
     developer: args.developer,
     discordUserId: args.discordUserId ?? previous?.discordUserId ?? null,
     connected: Object.hasOwn(args, "connected") ? args.connected : (previous?.connected ?? true),
+    hasDoorbell,
     providers: mergeProviders(previous?.providers, args.availableProviders),
     maxConcurrentTasks: args.maxConcurrentTasks ?? previous?.maxConcurrentTasks ?? 1,
     activeTaskIds: previous?.activeTaskIds ?? [],
@@ -475,15 +513,25 @@ async function registerStudio(tx, args, now) {
     status: args.status ?? previous?.status ?? "Ready for tasks",
   };
   await save(tx, "node:", args.studioId, studio, previous, MAX_STUDIOS);
-  const { studios } = await reconcileAndRoute(tx, now);
+  const { studios, newlyAssigned } = await reconcileAndRoute(tx, now);
   const latest = studios.find(item => item.studioId === args.studioId) ?? studio;
-  return { studio: summarizeStudio(latest, now), studioChanged: true };
+  return { studio: summarizeStudio(latest, now), studioChanged: true, wakeups: newlyAssigned };
 }
 
 async function setStudioControls(tx, args, now) {
   const timestamp = new Date(now).toISOString();
   const key = "node:" + args.studioId;
+  const doorbellKey = "doorbell:" + args.studioId;
   const previous = await tx.get(key);
+  let hasDoorbell = Boolean(previous?.hasDoorbell);
+  if (args.clearDoorbell) {
+    await tx.delete(doorbellKey);
+    hasDoorbell = false;
+  } else if (args.doorbellUrl) {
+    const validUrl = validateDoorbellUrl(args.doorbellUrl);
+    await tx.put(doorbellKey, { url: validUrl, updatedAt: timestamp });
+    hasDoorbell = true;
+  }
   const providers = { ...(previous?.providers ?? defaultProvidersMap(KNOWN_PROVIDERS)) };
   if (args.providers) {
     const entries = Object.entries(args.providers);
@@ -506,6 +554,7 @@ async function setStudioControls(tx, args, now) {
     developer: args.developer ?? previous?.developer ?? args.studioId,
     discordUserId: args.discordUserId ?? previous?.discordUserId ?? null,
     connected,
+    hasDoorbell,
     providers,
     maxConcurrentTasks: args.maxConcurrentTasks ?? previous?.maxConcurrentTasks ?? 1,
     activeTaskIds: previous?.activeTaskIds ?? [],
@@ -517,9 +566,9 @@ async function setStudioControls(tx, args, now) {
     status: args.status ?? (connected ? (previous?.status === "Disconnected" ? "Ready for tasks" : (previous?.status ?? "Ready for tasks")) : "Disconnected"),
   };
   await save(tx, "node:", args.studioId, studio, previous, MAX_STUDIOS);
-  const { studios } = await reconcileAndRoute(tx, now);
+  const { studios, newlyAssigned } = await reconcileAndRoute(tx, now);
   const latest = studios.find(item => item.studioId === args.studioId) ?? studio;
-  return { studio: summarizeStudio(latest, now), studioChanged: true };
+  return { studio: summarizeStudio(latest, now), studioChanged: true, wakeups: newlyAssigned };
 }
 
 async function enqueueTask(tx, args, now) {
@@ -551,9 +600,9 @@ async function enqueueTask(tx, args, now) {
     completedAt: null,
   };
   await save(tx, "task:", id, task, false, MAX_TASKS);
-  const { tasks } = await reconcileAndRoute(tx, now);
+  const { tasks, newlyAssigned } = await reconcileAndRoute(tx, now);
   const latest = tasks.find(item => item.taskId === id) ?? task;
-  return { task: latest, studioChanged: true };
+  return { task: latest, studioChanged: true, wakeups: newlyAssigned };
 }
 
 async function claimNextTask(tx, args, now) {
@@ -568,6 +617,7 @@ async function claimNextTask(tx, args, now) {
     developer: args.developer ?? previous.developer,
     discordUserId: previous?.discordUserId ?? null,
     connected: previous?.connected ?? true,
+    hasDoorbell: Boolean(previous?.hasDoorbell),
     providers: mergeProviders(previous?.providers, args.availableProviders),
     maxConcurrentTasks: previous?.maxConcurrentTasks ?? 1,
     activeTaskIds: previous?.activeTaskIds ?? [],
@@ -673,8 +723,18 @@ async function updateTask(tx, args, now) {
   }
 
   await tx.put(key, task);
-  await reconcileAndRoute(tx, now);
-  return { task, update: entry, studioChanged: true };
+  const { newlyAssigned } = await reconcileAndRoute(tx, now);
+  const wakeups = [...newlyAssigned];
+  if (entry.fromHuman && task.assignedStudioId && !TERMINAL_TASK_STATUSES.has(task.status)) {
+    wakeups.push({
+      event: "human_reply",
+      studioId: task.assignedStudioId,
+      taskId: task.taskId,
+      title: task.title,
+      assignedProvider: task.assignedProvider,
+    });
+  }
+  return { task, update: entry, studioChanged: true, wakeups };
 }
 
 async function listTasks(tx, args, now) {
@@ -777,8 +837,9 @@ async function execute(tx, name, args, now) {
       const existing = await tx.get(key);
       if (!existing) throw new HubError("Unknown studio", 404);
       await tx.delete(key);
-      await reconcileAndRoute(tx, now);
-      return { removed: true, studioId: args.studioId, studioChanged: true };
+      await tx.delete("doorbell:" + args.studioId);
+      const { newlyAssigned } = await reconcileAndRoute(tx, now);
+      return { removed: true, studioId: args.studioId, studioChanged: true, wakeups: newlyAssigned };
     }
     case "studio_enqueue_task": return enqueueTask(tx, args, now);
     case "studio_claim_next_task": return claimNextTask(tx, args, now);
@@ -800,13 +861,46 @@ export class StudioHub {
     validate(name, args);
     const result = await this.storage.transaction(tx => execute(tx, name, args, this.now()));
     const studioChanged = Boolean(result.studioChanged);
+    const wakeups = Array.isArray(result.wakeups) ? result.wakeups : [];
     delete result.studioChanged;
+    delete result.wakeups;
     // A transaction can retry. External side effects must happen only after commit.
     if (result.message) result.discord = await mirror(result.message, this.env, this.fetch);
+    if (wakeups.length > 0) {
+      await this.ringDoorbells(wakeups);
+    }
     if (this.onCommit && studioChanged) {
       await this.onCommit({ name, args, result, hub: this });
     }
     return result;
+  }
+
+  async ringDoorbells(wakeups) {
+    const seen = new Set();
+    for (const item of wakeups) {
+      if (!item?.studioId || seen.has(item.studioId)) continue;
+      seen.add(item.studioId);
+      const record = await this.storage.transaction(tx => tx.get("doorbell:" + item.studioId));
+      if (!record?.url) continue;
+      try {
+        await this.fetch(record.url, {
+          method: "POST",
+          redirect: "manual",
+          signal: AbortSignal.timeout(3000),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            event: item.event,
+            studioId: item.studioId,
+            taskId: item.taskId,
+            title: item.title,
+            assignedProvider: item.assignedProvider,
+          }),
+        });
+      } catch (err) {
+        // Doorbell URLs contain secret hook tokens. Never log the URL.
+        console.error("studio_doorbell_failed", err?.name ?? "Error");
+      }
+    }
   }
 
   async getSnapshot() {

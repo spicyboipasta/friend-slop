@@ -76,7 +76,9 @@ function truncate(text, max) {
 }
 
 function formatStudioLine(studio) {
-  const badge = studio.live ? "🟢 Live" : (studio.connected ? "🟡 Connected (waiting for T3 Code)" : "⚫ Disconnected");
+  const badge = studio.live
+    ? (studio.hasDoorbell ? "🟢 Live ⚡" : "🟢 Live")
+    : (studio.connected ? "🟡 Connected (waiting for T3 Code)" : "⚫ Disconnected");
   const providerList = Object.entries(studio.providers ?? {})
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([name, on]) => `${on ? "✅" : "⛔"} ${labelProvider(name)}`)
@@ -273,11 +275,11 @@ export function renderConnectHelpPayload(origin, actor) {
               + `> Connect me to the \`studio\` MCP server at \`${mcpUrl}\` with header \`Authorization: Bearer \${STUDIO_API_TOKEN}\` (keep \`\${STUDIO_API_TOKEN}\` literal).`,
           },
           {
-            name: "4️⃣ Go Live (Automatic Mode)",
+            name: "4️⃣ Go Live (Instant Doorbell Mode)",
             value:
               "Paste this into T3 Code:\n"
-              + `> Go live as \`${myStudio}\` (developer \`${myName}\`) with my enabled providers, and set a 2-minute check that calls \`studio_claim_next_task\`, works on assigned Discord tasks with the chosen provider, and reports updates back via \`studio_update_task\`.\n`
-              + "You'll turn **🟢 Live** on the panel! Click **Connect / Disconnect** in Discord anytime to pause.",
+              + `> Create a webhook scheduled task (\`type: "webhook"\`) that calls \`studio_claim_next_task\` for \`${myStudio}\` (developer \`${myName}\`), works on assigned Discord tasks with the chosen provider, and replies via \`studio_update_task\`; then register its \`webhookUrl\` as \`doorbellUrl\` in \`studio_register_studio\`.\n`
+              + "You'll turn **🟢 Live ⚡** on the panel—zero spam when idle, instant wakeup on tasks! Click **Connect / Disconnect** anytime to pause.",
           },
         ],
         footer: { text: "Your PC stays safe — nobody gets remote control of your computer, only opt-in game tasks." },

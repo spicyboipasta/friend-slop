@@ -341,3 +341,45 @@ test("Two-way Discord task flow delivers human replies to T3 Code and posts AI u
   assert.match(doneMsg.body.content, /T-1 finished/);
   assert.deepEqual(doneMsg.body.components, []);
 });
+
+test("Instant Doorbell Mode validates T3 relay URLs, hides secret hook tokens, stays live without polling, and rings on task + reply", async () => {
+  const rings = [];
+  const hookUrl = "https://relay.t3.codes/v1/hooks/env123/scheduled-task%3Aabc/super-secret-hook-token";
+  const { call, advance } = await createFixture({}, async (url, options) => {
+    rings.push({ url, method: options.method, body: JSON.parse(options.body) });
+    return new Response(null, { status: 202 });
+  });
+
+  // Reject non-T3-relay URLs to prevent SSRF.
+  const bad = await call("register_studio", {
+    studioId: "pasta-studio", developer: "Pasta", doorbellUrl: "https://evil.example/v1/hooks/a/b/c",
+  }, true);
+  assert.match(bad.error, /relay\.t3\.codes/);
+
+  // Register valid doorbell -> secret token never leaks in API outputs.
+  const reg = await call("register_studio", {
+    studioId: "pasta-studio", developer: "Pasta", availableProviders: ["claude"], doorbellUrl: hookUrl,
+  });
+  assert.equal(reg.studio.hasDoorbell, true);
+  assert.doesNotMatch(JSON.stringify(reg), /super-secret-hook-token/);
+
+  // Advance well past 10-minute polling TTL -> doorbell studio stays live!
+  advance(STUDIO_HEARTBEAT_TTL_MS * 6);
+  const listed = await call("list_studios");
+  assert.equal(listed.studios[0].live, true);
+  assert.doesNotMatch(JSON.stringify(listed), /super-secret-hook-token/);
+
+  // New task immediately rings the doorbell.
+  const { task } = await call("enqueue_task", { title: "Instant test", prompt: "Ping!", requestedBy: "Pasta" });
+  assert.equal(task.assignedStudioId, "pasta-studio");
+  assert.equal(rings.length, 1);
+  assert.equal(rings[0].url, hookUrl);
+  assert.equal(rings[0].body.event, "task_assigned");
+  assert.equal(rings[0].body.taskId, task.taskId);
+
+  // Claim task and send a human Discord reply -> immediately rings doorbell again!
+  await call("claim_next_task", { studioId: "pasta-studio" });
+  await call("update_task", { taskId: task.taskId, author: "Pasta", text: "Add sparkles!", fromHuman: true });
+  assert.equal(rings.length, 2);
+  assert.equal(rings[1].body.event, "human_reply");
+});
