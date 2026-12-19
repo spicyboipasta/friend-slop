@@ -31,11 +31,11 @@ function parseArgs(argv) {
 }
 
 const args = parseArgs(process.argv.slice(2));
-const token = (process.env.STUDIO_API_TOKEN ?? "").trim();
-const hubUrl = (args.hub ?? process.env.STUDIO_HUB_URL ?? "https://studio-a2a-hub.studio-a2a-hub.workers.dev").replace(/\/+$/, "");
+const token = (process.env.FRIEND_SLOP_STUDIO_TOKEN ?? process.env.STUDIO_API_TOKEN ?? "").trim();
+const hubUrl = (args.hub ?? process.env.STUDIO_HUB_URL ?? "https://friend-slop-hub.studio-a2a-hub.workers.dev").replace(/\/+$/, "");
 
 if (!token) {
-  console.error("Missing STUDIO_API_TOKEN environment variable.");
+  console.error("Missing FRIEND_SLOP_STUDIO_TOKEN or STUDIO_API_TOKEN environment variable.");
   process.exit(1);
 }
 if (!args.file || !args.title || !args.author) {

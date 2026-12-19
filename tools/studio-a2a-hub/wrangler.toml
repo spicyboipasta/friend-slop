@@ -1,4 +1,4 @@
-name = "studio-a2a-hub"
+name = "friend-slop-hub"
 main = "src/worker.js"
 compatibility_date = "2026-01-15"
 compatibility_flags = ["nodejs_compat"]
