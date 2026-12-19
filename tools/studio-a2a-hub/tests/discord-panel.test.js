@@ -143,7 +143,11 @@ test("Dev role is strictly required to trigger work or toggle controls, while Re
   assert.equal(help.data.flags, 64);
   assert.match(help.data.embeds[0].title, /How to Connect/);
   assert.match(help.data.embeds[0].fields[1].value, /spectator-studio/);
+  assert.match(help.data.embeds[0].fields[2].value, /https:\/\/github\.com\/spicyboipasta\/friend-slop/);
   assert.match(help.data.embeds[0].fields[2].value, /https:\/\/studio\.example\/mcp/);
+  for (const field of help.data.embeds[0].fields) {
+    assert.ok(field.value.length <= 1024, `Embed field exceeds 1024 chars: ${field.name}`);
+  }
 
   // Missing DISCORD_DEV_ROLE_ID fails closed.
   const unconfigured = await createFixture({ DISCORD_DEV_ROLE_ID: "" });
@@ -266,6 +270,19 @@ test("Two-way Discord task flow delivers human replies to T3 Code and posts AI u
   });
 
   await call("register_studio", { studioId: "sam-pc", developer: "Sam", discordUserId: "u-sam", availableProviders: ["claude"] });
+
+  // Clicking Assign Task opens a modal that obeys Discord's strict 45-char title/label limits.
+  const openModal = await (await discord({
+    type: 3, channel_id: "chan-work", member: member("u-alex", "Alex"), data: { custom_id: "panel:new_task" },
+  })).json();
+  assert.equal(openModal.type, 9);
+  assert.ok(openModal.data.title.length <= 45);
+  for (const row of openModal.data.components) {
+    for (const input of row.components) {
+      assert.ok(input.label.length <= 45, `Modal label exceeds 45 chars: ${input.label}`);
+      if (input.placeholder) assert.ok(input.placeholder.length <= 100);
+    }
+  }
 
   // Human submits New Task modal in Discord.
   const modalRes = await (await discord({

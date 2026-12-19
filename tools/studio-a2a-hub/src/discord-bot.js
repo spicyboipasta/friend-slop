@@ -262,14 +262,14 @@ export function renderConnectHelpPayload(origin, actor) {
             value: `Click **Connect / Disconnect** on the Control Panel. Discord automatically creates your studio as \`${myStudio}\` using your Discord name. Use the **Toggle** buttons anytime to pick which AI models you want to share.`,
           },
           {
-            name: "3️⃣ Connect T3 Code to the Shared Hub",
+            name: "3️⃣ Clone Repo & Connect T3 Code",
             value:
-              "Save the password once in PowerShell, then **restart T3 Code**:\n"
+              "Clone **https://github.com/spicyboipasta/friend-slop**, save the Studio Password in PowerShell, and **restart T3 Code**:\n"
               + "```powershell\n"
               + '$t = Read-Host "Studio Password" -MaskInput\n'
               + '[Environment]::SetEnvironmentVariable("STUDIO_API_TOKEN", $t, "User")\n'
               + "```\n"
-              + "Open the `friend-slop` folder in T3 Code and paste:\n"
+              + "Open `friend-slop` in T3 Code and paste:\n"
               + `> Connect me to the \`studio\` MCP server at \`${mcpUrl}\` with header \`Authorization: Bearer \${STUDIO_API_TOKEN}\` (keep \`\${STUDIO_API_TOKEN}\` literal).`,
           },
           {
@@ -311,12 +311,12 @@ function newTaskModal() {
           components: [{
             type: 4,
             custom_id: "provider",
-            label: "AI Provider (auto, claude, codex, gemini, grok)",
+            label: "AI Provider (or leave as auto)",
             style: 1,
             max_length: 32,
             required: false,
             value: "auto",
-            placeholder: "auto (spreads usage fairly)",
+            placeholder: "auto, claude, codex, gemini, or grok",
           }],
         },
         {
