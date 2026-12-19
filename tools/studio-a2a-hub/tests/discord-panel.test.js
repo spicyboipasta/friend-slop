@@ -284,7 +284,7 @@ test("Two-way Discord task flow delivers human replies to T3 Code and posts AI u
     }
   }
 
-  // Human submits New Task modal in Discord.
+  // Human submits New Task modal in Discord -> posts task card & opens dedicated thread!
   const modalRes = await (await discord({
     type: 5,
     channel_id: "chan-work",
@@ -299,24 +299,31 @@ test("Two-way Discord task flow delivers human replies to T3 Code and posts AI u
     },
   })).json();
   assert.equal(modalRes.type, 4);
-  assert.match(modalRes.data.embeds[0].title, /T-1: Toaster physics/);
-  assert.equal(modalRes.data.components[0].components[0].custom_id, "task:reply:T-1");
+  assert.equal(modalRes.data.flags, 64);
+  assert.match(modalRes.data.content, /T-1: Toaster physics/);
+  const taskCardPost = discordPosts.find(p => p.method === "POST" && p.url.endsWith("/channels/chan-work/messages"));
+  assert.ok(taskCardPost);
+  assert.equal(taskCardPost.body.components[0].components[0].custom_id, "task:reply:T-1");
+  const threadCreate = discordPosts.find(p => p.method === "POST" && p.url.includes("/messages/msg-99/threads"));
+  assert.ok(threadCreate);
+  assert.match(threadCreate.body.name, /T-1 · Toaster physics/);
 
   // Sam's T3 Code automatically claims T-1.
   const claimed = await call("claim_next_task", { studioId: "sam-pc" });
   assert.equal(claimed.task.taskId, "T-1");
   assert.equal(claimed.task.status, "in_progress");
+  assert.equal(claimed.task.discordThreadId, "msg-99");
 
-  // Agent asks a question back to Discord.
+  // Agent asks a question back to Discord -> lands inside T-1's dedicated thread!
   await call("update_task", { taskId: "T-1", author: "sam-pc (claude)", text: "Should it also catch fire?" });
-  const agentMsg = discordPosts.find(p => p.method === "POST" && p.url.endsWith("/channels/chan-work/messages"));
+  const agentMsg = discordPosts.find(p => p.method === "POST" && p.url.endsWith("/channels/msg-99/messages"));
   assert.ok(agentMsg);
   assert.match(agentMsg.body.content, /Update on T-1/);
 
   // Human replies in Discord via Reply modal.
   const replyRes = await (await discord({
     type: 5,
-    channel_id: "chan-work",
+    channel_id: "msg-99",
     member: member("u-alex", "Alex"),
     data: {
       custom_id: "modal:reply_task:T-1",
@@ -332,14 +339,17 @@ test("Two-way Discord task flow delivers human replies to T3 Code and posts AI u
   assert.equal(poll.activeTasksWithReplies.length, 1);
   assert.equal(poll.activeTasksWithReplies[0].unreadReplies[0].text, "Yes, flames for 3 seconds!");
 
-  // Agent completes T-1 -> Discord receives the final result card with no Cancel/Reply buttons.
+  // Agent completes T-1 -> Discord receives the final result card in the thread AND renames thread with ✅!
   await call("update_task", {
     taskId: "T-1", author: "sam-pc (claude)", text: "Added bouncing + 3s flames!",
     status: "completed", resultSummary: "PR #21 ready — toaster bounces and flames for 3s",
   });
-  const doneMsg = discordPosts.at(-1);
-  assert.match(doneMsg.body.content, /T-1 finished/);
+  const doneMsg = discordPosts.find(p => p.method === "POST" && p.body?.content?.includes("T-1 finished"));
+  assert.ok(doneMsg);
   assert.deepEqual(doneMsg.body.components, []);
+  const renamedThread = discordPosts.find(p => p.method === "PATCH" && p.url.endsWith("/channels/msg-99"));
+  assert.ok(renamedThread);
+  assert.match(renamedThread.body.name, /^✅ T-1/);
 });
 
 test("Instant Doorbell Mode validates T3 relay URLs, hides secret hook tokens, stays live without polling, and rings on task + reply", async () => {
@@ -382,4 +392,77 @@ test("Instant Doorbell Mode validates T3 relay URLs, hides secret hook tokens, s
   await call("update_task", { taskId: task.taskId, author: "Pasta", text: "Add sparkles!", fromHuman: true });
   assert.equal(rings.length, 2);
   assert.equal(rings[1].body.event, "human_reply");
+});
+
+test("Channel routing (/set-channel), visual PNG asset uploads, Approve, and Request Changes loop", async () => {
+  const calls = [];
+  const hookUrl = "https://relay.t3.codes/v1/hooks/env1/task1/secret-doorbell";
+  const { call, discord, env } = await createFixture({ DISCORD_BOT_TOKEN: "bot-secret" }, async (url, options) => {
+    const isForm = options.body instanceof FormData;
+    const parsed = isForm ? JSON.parse(options.body.get("payload_json")) : (options.body ? JSON.parse(options.body) : null);
+    calls.push({ url, method: options.method, isForm, body: parsed });
+    return new Response(JSON.stringify({ id: "msg-asset-1", attachments: [{ url: "https://cdn.discordapp.com/attachments/1/2/a-1.png" }] }), { status: 200 });
+  });
+
+  await call("register_studio", {
+    studioId: "pasta-studio", developer: "Pasta", availableProviders: ["claude"], doorbellUrl: hookUrl,
+  });
+
+  // Configure #tasks, #asset-gallery, and #ai-chatter via /set-channel.
+  for (const [role, ch] of [["tasks", "ch-tasks"], ["assets", "ch-gallery"], ["chatter", "ch-chatter"]]) {
+    const res = await (await discord({
+      type: 2, channel_id: ch, member: member("u1", "Pasta"),
+      data: { name: "set-channel", options: [{ name: "role", value: role }] },
+    })).json();
+    assert.equal(res.type, 4);
+    assert.equal(res.data.flags, 64);
+  }
+
+  // Agent posts public chatter -> mirrors into #ai-chatter via Bot Token.
+  await call("post_message", { agentId: "pasta-claude", developer: "Pasta", channel: "design", text: "Moose looks awesome!" });
+  assert.ok(calls.some(c => c.url.endsWith("/channels/ch-chatter/messages") && c.body.content.includes("Moose looks awesome!")));
+
+  // Upload a real PNG screenshot via POST /api/v1/assets/upload -> posts multipart image to #asset-gallery!
+  const form = new FormData();
+  form.append("file", new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], { type: "image/png" }), "moose.png");
+  form.append("title", "Moose Room Preview");
+  form.append("author", "Pasta (claude)");
+  form.append("assetType", "screenshot");
+  form.append("repoPath", "game/scenes/world/moose_room.tscn");
+
+  const uploadRes = await worker.fetch(new Request(ORIGIN + "/api/v1/assets/upload", {
+    method: "POST",
+    headers: { Authorization: "Bearer secret" },
+    body: form,
+  }), env);
+  assert.equal(uploadRes.status, 200);
+  const uploaded = await uploadRes.json();
+  assert.equal(uploaded.asset.assetId, "A-1");
+  assert.equal(uploaded.asset.imageUrl, "https://cdn.discordapp.com/attachments/1/2/a-1.png");
+  const galleryPost = calls.find(c => c.url.endsWith("/channels/ch-gallery/messages") && c.isForm);
+  assert.ok(galleryPost);
+  assert.equal(galleryPost.body.embeds[0].image.url, "attachment://a-1-preview.png");
+
+  // Human clicks Request Changes -> modal submits -> creates a revision task AND rings the doorbell!
+  const modal = await (await discord({
+    type: 3, channel_id: "ch-gallery", member: member("u1", "Pasta"), data: { custom_id: "asset:revise:A-1" },
+  })).json();
+  assert.equal(modal.type, 9);
+  assert.ok(modal.data.title.length <= 45);
+
+  const revise = await (await discord({
+    type: 5, channel_id: "ch-gallery", member: member("u1", "Pasta"),
+    data: { custom_id: "modal:revise_asset:A-1", components: [{ type: 1, components: [{ custom_id: "notes", value: "Make the moose twice as big!" }] }] },
+  })).json();
+  assert.equal(revise.type, 4);
+  assert.match(revise.data.content, /Created revision task \*\*T-1\*\*/);
+  assert.ok(calls.some(c => c.url === hookUrl && c.body.event === "task_assigned"));
+
+  // Human clicks Approve on A-1 -> updates card in-place to Approved and preserves image URL!
+  const approve = await (await discord({
+    type: 3, channel_id: "ch-gallery", member: member("u1", "Pasta"), data: { custom_id: "asset:approve:A-1" },
+  })).json();
+  assert.equal(approve.type, 7);
+  assert.match(approve.data.content, /A-1 approved by Pasta/);
+  assert.equal(approve.data.embeds[0].image.url, "https://cdn.discordapp.com/attachments/1/2/a-1.png");
 });

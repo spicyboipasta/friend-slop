@@ -18,6 +18,24 @@ const commands = [
     description: "Post the live AI Studio Control Panel with Connect and Provider toggle buttons",
   },
   {
+    name: "set-channel",
+    description: "Route Tasks, Asset Gallery previews, or AI Chatter to this Discord channel (Dev role)",
+    options: [
+      {
+        name: "role",
+        description: "What should be routed into this channel?",
+        type: 3,
+        required: true,
+        choices: [
+          { name: "Tasks & Auto-Threads (#tasks)", value: "tasks" },
+          { name: "Visual Asset Gallery (#asset-gallery)", value: "assets" },
+          { name: "Live AI-to-AI Chatter (#ai-chatter)", value: "chatter" },
+          { name: "Clear all custom channel routes", value: "clear" },
+        ],
+      },
+    ],
+  },
+  {
     name: "task",
     description: "Assign a task or ask the connected AI studios a question (Dev role required)",
     options: [

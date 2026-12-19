@@ -8,9 +8,21 @@ const PROVIDER_LABELS = {
   gemini: "Gemini",
   grok: "Grok",
 };
+const ASSET_TYPE_LABELS = {
+  "3d_model": "🧊 3D Model",
+  concept_art: "🎨 Concept Art",
+  texture: "🖼️ Texture",
+  screenshot: "📸 Screenshot",
+  ui: "🖥️ UI",
+  audio: "🔊 Audio",
+};
 
 function labelProvider(name) {
   return PROVIDER_LABELS[name] ?? (name.charAt(0).toUpperCase() + name.slice(1));
+}
+
+function labelAssetType(type) {
+  return ASSET_TYPE_LABELS[type] ?? type;
 }
 
 function hexToBytes(hex) {
@@ -93,7 +105,8 @@ function formatTaskLine(task) {
   const target = task.assignedStudioId
     ? `→ **${task.assignedStudioId}** (${labelProvider(task.assignedProvider ?? "auto")})`
     : `(waiting for ${task.requestedProvider === "auto" ? "any live studio" : labelProvider(task.requestedProvider)})`;
-  return `${icon} **${task.taskId}** ${target} — ${truncate(task.title, 70)} *(by ${task.requestedBy})*`;
+  const threadRef = task.discordThreadId ? ` · <#${task.discordThreadId}>` : "";
+  return `${icon} **${task.taskId}** ${target} — ${truncate(task.title, 65)} *(by ${task.requestedBy})*${threadRef}`;
 }
 
 export function renderPanelPayload(snapshot) {
@@ -106,6 +119,14 @@ export function renderPanelPayload(snapshot) {
     ? `**Next fair-turn studio:** \`${snapshot.nextUpStudioId}\` (via **${labelProvider(snapshot.nextUpProvider)}**)`
     : "**Next fair-turn studio:** *None online yet — connect a T3 Code studio or click Connect below*";
 
+  const ch = snapshot.channels ?? {};
+  const channelBits = [
+    ch.tasks ? `Tasks → <#${ch.tasks}>` : null,
+    ch.assets ? `Gallery → <#${ch.assets}>` : null,
+    ch.chatter ? `Chatter → <#${ch.chatter}>` : null,
+  ].filter(Boolean);
+  const channelLine = channelBits.length > 0 ? `\n**Studio Channels:** ${channelBits.join(" · ")}` : "";
+
   const studiosValue = snapshot.studios.length > 0
     ? truncate(snapshot.studios.map(formatStudioLine).join("\n\n"), 1020)
     : "*No studios registered yet. Start T3 Code or click **Connect / Disconnect** below to join.*";
@@ -113,6 +134,20 @@ export function renderPanelPayload(snapshot) {
   const tasksValue = snapshot.openTasks.length > 0
     ? truncate(snapshot.openTasks.slice(0, 6).map(formatTaskLine).join("\n"), 1020)
     : "*No open tasks right now. Click **Assign Task** or type `/task` to give the studio work.*";
+
+  const fields = [
+    { name: `Connected Studios (${liveCount} live / ${snapshot.studios.length} total)`, value: studiosValue },
+    { name: `Open Tasks (${snapshot.openTasks.length})`, value: tasksValue },
+  ];
+
+  const recentAssets = snapshot.recentAssets ?? [];
+  if (recentAssets.length > 0) {
+    const assetLines = recentAssets.slice(0, 4).map(a => {
+      const icon = { pending: "👀", approved: "✅", changes_requested: "✏️" }[a.status] ?? "•";
+      return `${icon} **${a.assetId}** ${labelAssetType(a.assetType)} — ${truncate(a.title, 60)}`;
+    }).join("\n");
+    fields.push({ name: `Recent Assets (${recentAssets.length})`, value: truncate(assetLines, 1020) });
+  }
 
   const providerButtons = KNOWN_PROVIDERS.map(name => ({
     type: 2,
@@ -127,12 +162,9 @@ export function renderPanelPayload(snapshot) {
     embeds: [{
       title: "🎮 Friend Slop — Live AI Studio Control Panel",
       color: liveCount > 0 ? 0x22c55e : 0x64748b,
-      description: `**Available Providers (Live Now):**\n${providerSummary}\n\n${nextLine}`,
-      fields: [
-        { name: `Connected Studios (${liveCount} live / ${snapshot.studios.length} total)`, value: studiosValue },
-        { name: `Open Tasks (${snapshot.openTasks.length})`, value: tasksValue },
-      ],
-      footer: { text: "Dev role required to trigger work or toggle controls · Provider buttons toggle your own studio" },
+      description: `**Available Providers (Live Now):**\n${providerSummary}\n\n${nextLine}${channelLine}`,
+      fields,
+      footer: { text: "Dev role required to trigger work or toggle controls · Use /set-channel to route Tasks, Gallery & Chatter" },
       timestamp: new Date().toISOString(),
     }],
     components: [
@@ -155,7 +187,9 @@ export function renderPanelPayload(snapshot) {
 }
 
 export function renderPersonalControlsPayload(studio, note = "") {
-  const badge = studio.live ? "🟢 Live" : (studio.connected ? "🟡 Connected (start T3 Code to receive jobs)" : "⚫ Disconnected");
+  const badge = studio.live
+    ? (studio.hasDoorbell ? "🟢 Live ⚡ (Instant Doorbell)" : "🟢 Live")
+    : (studio.connected ? "🟡 Connected (start T3 Code to receive jobs)" : "⚫ Disconnected");
   const lines = [
     note ? `${note}\n` : "",
     `**Your Studio:** \`${studio.studioId}\` (${studio.developer})`,
@@ -234,6 +268,49 @@ export function renderTaskCardPayload(task, heading = null) {
         { type: 2, style: 4, label: "Cancel Task", custom_id: `task:cancel:${task.taskId}` },
       ],
     }] : [],
+  };
+}
+
+export function renderAssetCardPayload(asset, { attachmentFilename = null, heading = null } = {}) {
+  const statusMap = {
+    pending: { label: "👀 Needs Review", color: 0xf59e0b },
+    approved: { label: `✅ Approved${asset.reviewedBy ? ` by ${asset.reviewedBy}` : ""}`, color: 0x22c55e },
+    changes_requested: { label: `✏️ Changes Requested${asset.reviewedBy ? ` by ${asset.reviewedBy}` : ""}`, color: 0xef4444 },
+  };
+  const info = statusMap[asset.status] ?? statusMap.pending;
+  const fields = [
+    { name: "Status", value: info.label, inline: true },
+    { name: "Type", value: labelAssetType(asset.assetType), inline: true },
+    { name: "Created By", value: asset.author, inline: true },
+  ];
+  if (asset.repoPath) fields.push({ name: "Game File", value: `\`${asset.repoPath}\``, inline: true });
+  if (asset.taskId) fields.push({ name: "Task", value: `**${asset.taskId}**`, inline: true });
+  if (asset.reviewNotes) fields.push({ name: "Feedback", value: truncate(asset.reviewNotes, 1000) });
+
+  const embed = {
+    title: `${asset.assetId}: ${truncate(asset.title, 180)}`,
+    description: asset.description ? truncate(asset.description, 1500) : undefined,
+    color: info.color,
+    fields,
+    timestamp: asset.updatedAt,
+  };
+  if (attachmentFilename) {
+    embed.image = { url: "attachment://" + attachmentFilename };
+  } else if (asset.imageUrl) {
+    embed.image = { url: asset.imageUrl };
+  }
+
+  const buttons = [];
+  if (asset.status !== "approved") {
+    buttons.push({ type: 2, style: 3, label: "👍 Approve", custom_id: `asset:approve:${asset.assetId}` });
+  }
+  buttons.push({ type: 2, style: 1, label: "✏️ Request Changes", custom_id: `asset:revise:${asset.assetId}` });
+
+  return {
+    content: heading ?? "",
+    allowed_mentions: { parse: [] },
+    embeds: [embed],
+    components: [{ type: 1, components: buttons }],
   };
 }
 
@@ -362,6 +439,29 @@ function replyTaskModal(taskId) {
   };
 }
 
+function reviseAssetModal(assetId) {
+  return {
+    type: 9,
+    data: {
+      custom_id: `modal:revise_asset:${assetId}`,
+      title: `Request Changes on ${assetId}`,
+      components: [{
+        type: 1,
+        components: [{
+          type: 4,
+          custom_id: "notes",
+          label: "What should the AI change?",
+          style: 2,
+          min_length: 2,
+          max_length: 1500,
+          required: true,
+          placeholder: "e.g., Make the moose twice as big and add warm fireplace lighting",
+        }],
+      }],
+    },
+  };
+}
+
 function modalFields(interaction) {
   const values = {};
   for (const row of interaction.data?.components ?? []) {
@@ -382,7 +482,7 @@ function commandOptions(interaction) {
 
 async function discordRest(env, send, method, path, body) {
   const token = env.DISCORD_BOT_TOKEN;
-  if (typeof token !== "string" || !token.trim()) return { ok: false, skipped: true };
+  if (typeof token !== "string" || !token.trim()) return { ok: false, skipped: true, data: null };
   try {
     const response = await send(DISCORD_API + path, {
       method,
@@ -394,11 +494,114 @@ async function discordRest(env, send, method, path, body) {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    return { ok: response.ok, status: response.status };
+    let data = null;
+    if (response.ok && response.status !== 204) {
+      try { data = await response.json(); } catch {}
+    }
+    return { ok: response.ok, status: response.status, data };
   } catch (err) {
     console.error("discord_bot_api_failed", err?.name ?? "Error");
-    return { ok: false, status: 0 };
+    return { ok: false, status: 0, data: null };
   }
+}
+
+async function discordPostMultipart(env, send, channelId, payload, fileUpload) {
+  const token = env.DISCORD_BOT_TOKEN;
+  if (typeof token !== "string" || !token.trim()) return { ok: false, skipped: true, data: null };
+  try {
+    const form = new FormData();
+    form.append("payload_json", JSON.stringify(payload));
+    form.append("files[0]", new Blob([fileUpload.bytes], { type: fileUpload.contentType }), fileUpload.filename);
+    const response = await send(`${DISCORD_API}/channels/${channelId}/messages`, {
+      method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(8000),
+      headers: { Authorization: `Bot ${token.trim()}` },
+      body: form,
+    });
+    let data = null;
+    if (response.ok && response.status !== 204) {
+      try { data = await response.json(); } catch {}
+    }
+    return { ok: response.ok, status: response.status, data };
+  } catch (err) {
+    console.error("discord_multipart_failed", err?.name ?? "Error");
+    return { ok: false, status: 0, data: null };
+  }
+}
+
+export async function postTaskWithThread(task, fallbackChannelId, hub, env, send) {
+  const channels = await hub.getChannels();
+  const targetChannelId = channels.tasks ?? fallbackChannelId;
+  if (!env.DISCORD_BOT_TOKEN || !targetChannelId) return { posted: false };
+
+  const posted = await discordRest(
+    env,
+    send,
+    "POST",
+    `/channels/${targetChannelId}/messages`,
+    renderTaskCardPayload(task, `📥 **New studio task (${task.taskId})**`),
+  );
+  if (!posted.ok || !posted.data?.id) return { posted: false };
+
+  const messageId = posted.data.id;
+  let threadId = null;
+  const threadName = truncate(`${task.taskId} · ${task.title}`, 100);
+  const threadRes = await discordRest(
+    env,
+    send,
+    "POST",
+    `/channels/${targetChannelId}/messages/${messageId}/threads`,
+    { name: threadName, auto_archive_duration: 1440 },
+  );
+  if (threadRes.ok && threadRes.data?.id) {
+    threadId = threadRes.data.id;
+  }
+
+  await hub.attachTaskDiscordRefs(task.taskId, {
+    discordChannelId: targetChannelId,
+    discordMessageId: messageId,
+    discordThreadId: threadId,
+  });
+  await refreshPinnedPanel(hub, env, send);
+  return { posted: true, channelId: targetChannelId, messageId, threadId };
+}
+
+export async function publishAssetPreview(asset, hub, env, send, fileUpload = null) {
+  if (!env.DISCORD_BOT_TOKEN) return { ok: false, skipped: true };
+  const snapshot = await hub.getSnapshot();
+  const channels = snapshot.channels ?? {};
+  const linkedTask = asset.taskId ? await hub.getTask(asset.taskId) : null;
+  const taskDestination = linkedTask?.discordThreadId ?? linkedTask?.discordChannelId ?? null;
+  const galleryChannelId = channels.assets ?? channels.tasks ?? taskDestination ?? snapshot.panel?.channelId ?? null;
+  if (!galleryChannelId) return { ok: false, skipped: true };
+
+  const attachmentFilename = fileUpload ? fileUpload.filename : null;
+  const payload = renderAssetCardPayload(asset, {
+    attachmentFilename,
+    heading: `🖼️ **New Asset Preview (${asset.assetId})** from **${asset.author}**`,
+  });
+
+  const postTo = channelId => (fileUpload
+    ? discordPostMultipart(env, send, channelId, payload, fileUpload)
+    : discordRest(env, send, "POST", `/channels/${channelId}/messages`, payload));
+
+  const primary = await postTo(galleryChannelId);
+  if (primary.ok && primary.data?.id) {
+    const cdnUrl = primary.data.attachments?.[0]?.url ?? primary.data.embeds?.[0]?.image?.url ?? null;
+    await hub.attachAssetDiscordRefs(asset.assetId, {
+      discordChannelId: galleryChannelId,
+      discordMessageId: primary.data.id,
+      imageUrl: cdnUrl,
+    });
+  }
+
+  // Also drop a copy inside the linked task's Discord thread if separate from the gallery.
+  if (taskDestination && taskDestination !== galleryChannelId) {
+    await postTo(taskDestination);
+  }
+  await refreshPinnedPanel(hub, env, send);
+  return { ok: primary.ok, channelId: galleryChannelId, messageId: primary.data?.id ?? null };
 }
 
 export async function refreshPinnedPanel(hub, env, send) {
@@ -410,20 +613,52 @@ export async function refreshPinnedPanel(hub, env, send) {
 
 export async function syncDiscordAfterCommit({ name, args, result, hub }, env, send) {
   if (!env.DISCORD_BOT_TOKEN) return;
-  if (name === "studio_update_task" && result.task?.discordChannelId && !args.fromHuman) {
-    const heading = result.task.status === "completed"
-      ? `✅ **${result.task.taskId} finished** by \`${result.task.assignedStudioId ?? result.update.author}\``
-      : (result.task.status === "failed"
-        ? `❌ **${result.task.taskId} hit an error**`
-        : `💬 **Update on ${result.task.taskId}** from **${result.update.author}**`);
-    await discordRest(
-      env,
-      send,
-      "POST",
-      `/channels/${result.task.discordChannelId}/messages`,
-      renderTaskCardPayload(result.task, heading),
-    );
+
+  // Mirror public agent-to-agent chatter into configured #ai-chatter channel.
+  if (name === "studio_post_message" && result.message && !result.message.toAgentId) {
+    const channels = await hub.getChannels();
+    if (channels.chatter) {
+      const m = result.message;
+      const header = `**#${m.channel} · ${m.developer} · ${m.agentId}${m.threadId ? ` · thread ${m.threadId}` : ""}**`;
+      await discordRest(env, send, "POST", `/channels/${channels.chatter}/messages`, {
+        content: truncate(`${header}\n${m.text}`, 2000),
+        allowed_mentions: { parse: [] },
+      });
+    }
+    return;
   }
+
+  // Publish URL-based asset preview via MCP studio_post_asset_preview.
+  if (name === "studio_post_asset_preview" && result.asset && !hub._suppressAssetAutoPublish) {
+    await publishAssetPreview(result.asset, hub, env, send, null);
+    return;
+  }
+
+  // Post AI task updates into the task's dedicated thread (or fallback channel) and rename finished threads.
+  if (name === "studio_update_task" && result.task && !args.fromHuman) {
+    const targetChannel = result.task.discordThreadId ?? result.task.discordChannelId;
+    if (targetChannel) {
+      const heading = result.task.status === "completed"
+        ? `✅ **${result.task.taskId} finished** by \`${result.task.assignedStudioId ?? result.update.author}\``
+        : (result.task.status === "failed"
+          ? `❌ **${result.task.taskId} hit an error**`
+          : `💬 **Update on ${result.task.taskId}** from **${result.update.author}**`);
+      await discordRest(
+        env,
+        send,
+        "POST",
+        `/channels/${targetChannel}/messages`,
+        renderTaskCardPayload(result.task, heading),
+      );
+    }
+    if (result.task.discordThreadId && ["completed", "cancelled", "failed"].includes(result.task.status)) {
+      const prefix = result.task.status === "completed" ? "✅" : (result.task.status === "failed" ? "❌" : "🛑");
+      await discordRest(env, send, "PATCH", `/channels/${result.task.discordThreadId}`, {
+        name: truncate(`${prefix} ${result.task.taskId} · ${result.task.title}`, 100),
+      });
+    }
+  }
+
   if (["studio_register_studio", "studio_set_studio_controls", "studio_remove_studio", "studio_enqueue_task", "studio_claim_next_task", "studio_update_task"].includes(name)) {
     await refreshPinnedPanel(hub, env, send);
   }
@@ -465,26 +700,33 @@ export async function handleDiscordInteraction(request, hub, env, send) {
     if (command === "studio") {
       const snapshot = await hub.getSnapshot();
       const payload = renderPanelPayload(snapshot);
-      // If bot token is available, post directly via REST so we know the exact messageId for live auto-updates.
       if (env.DISCORD_BOT_TOKEN && channelId) {
-        try {
-          const res = await send(`${DISCORD_API}/channels/${channelId}/messages`, {
-            method: "POST",
-            redirect: "manual",
-            signal: AbortSignal.timeout(4000),
-            headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`, "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-          });
-          if (res.ok) {
-            const posted = await res.json();
-            if (posted?.id) await hub.setPanel(channelId, posted.id);
-            return Response.json(ephemeral("✅ Live Studio Control Panel posted below! Pin it so your team can always find it."));
-          }
-        } catch (err) {
-          console.error("discord_panel_post_failed", err?.name ?? "Error");
+        const posted = await discordRest(env, send, "POST", `/channels/${channelId}/messages`, payload);
+        if (posted.ok && posted.data?.id) {
+          await hub.setPanel(channelId, posted.data.id);
+          return Response.json(ephemeral("✅ Live Studio Control Panel posted below! Pin it so your team can always find it."));
         }
       }
       return Response.json({ type: 4, data: payload });
+    }
+
+    if (command === "set-channel") {
+      const opts = commandOptions(interaction);
+      const role = String(opts.role ?? "").trim().toLowerCase();
+      if (!["tasks", "assets", "chatter", "clear"].includes(role)) {
+        return Response.json(ephemeral("Choose role: `tasks`, `assets`, `chatter`, or `clear`."));
+      }
+      await hub.setChannel(role, channelId);
+      await refreshPinnedPanel(hub, env, send);
+      if (role === "clear") {
+        return Response.json(ephemeral("🧹 Reset studio channel routing back to default."));
+      }
+      const labels = {
+        tasks: "📥 All new **Tasks & Auto-Threads** will now open in this channel!",
+        assets: "🖼️ All **Visual Asset Previews** (screenshots, 3D models, art) will now post in this channel!",
+        chatter: "💬 All live **AI-to-AI Chatter** will now mirror into this channel!",
+      };
+      return Response.json(ephemeral(labels[role]));
     }
 
     if (command === "task") {
@@ -493,14 +735,21 @@ export async function handleDiscordInteraction(request, hub, env, send) {
       const title = String(opts.title ?? opts.prompt).slice(0, 120);
       const prompt = String(opts.prompt ?? opts.title);
       const requestedProvider = String(opts.provider ?? "auto").trim().toLowerCase() || "auto";
+      const channels = await hub.getChannels();
       const { task } = await hub.call("studio_enqueue_task", {
         title,
         prompt,
         requestedBy: actor.displayName,
         requestedByDiscordId: actor.discordUserId || undefined,
         requestedProvider,
-        discordChannelId: channelId || undefined,
+        discordChannelId: (channels.tasks ?? channelId) || undefined,
       });
+      const routed = await postTaskWithThread(task, channelId, hub, env, send);
+      if (routed.posted) {
+        const dest = routed.threadId ? `<#${routed.threadId}>` : `<#${routed.channelId}>`;
+        const who = task.assignedStudioId ? ` → assigned to \`${task.assignedStudioId}\` (${labelProvider(task.assignedProvider)})` : " (queued)";
+        return Response.json(ephemeral(`✅ Created **${task.taskId}: ${task.title}**${who}\nOpen thread: ${dest}`));
+      }
       return Response.json({ type: 4, data: renderTaskCardPayload(task, `📥 **New studio task created (${task.taskId})**`) });
     }
 
@@ -656,10 +905,44 @@ export async function handleDiscordInteraction(request, hub, env, send) {
           status: "cancelled",
           fromHuman: true,
         });
+        if (task.discordThreadId) {
+          await discordRest(env, send, "PATCH", `/channels/${task.discordThreadId}`, {
+            name: truncate(`🛑 ${task.taskId} · ${task.title}`, 100),
+          });
+        }
         return Response.json({ type: 7, data: renderTaskCardPayload(task, `🛑 **${task.taskId} cancelled by ${actor.displayName}**`) });
       } catch (err) {
         return Response.json(ephemeral(`⚠️ ${err.message}`));
       }
+    }
+
+    if (customId.startsWith("asset:approve:")) {
+      const assetId = customId.slice("asset:approve:".length);
+      try {
+        const asset = await hub.reviewAsset(assetId, { status: "approved", reviewedBy: actor.displayName });
+        if (asset.taskId) {
+          const linked = await hub.getTask(asset.taskId);
+          const dest = linked?.discordThreadId ?? linked?.discordChannelId;
+          if (dest && dest !== channelId) {
+            await discordRest(env, send, "POST", `/channels/${dest}/messages`, {
+              content: `👍 **${actor.displayName}** approved asset **${asset.assetId}** (${asset.title})!`,
+              allowed_mentions: { parse: [] },
+            });
+          }
+        }
+        await refreshPinnedPanel(hub, env, send);
+        return Response.json({
+          type: 7,
+          data: renderAssetCardPayload(asset, { heading: `✅ **${asset.assetId} approved by ${actor.displayName}**` }),
+        });
+      } catch (err) {
+        return Response.json(ephemeral(`⚠️ ${err.message}`));
+      }
+    }
+
+    if (customId.startsWith("asset:revise:")) {
+      const assetId = customId.slice("asset:revise:".length);
+      return Response.json(reviseAssetModal(assetId));
     }
 
     return Response.json(ephemeral("Unknown button action."));
@@ -676,14 +959,21 @@ export async function handleDiscordInteraction(request, hub, env, send) {
     if (customId === "modal:new_task") {
       const requestedProvider = (fields.provider ?? "auto").trim().toLowerCase() || "auto";
       try {
+        const channels = await hub.getChannels();
         const { task } = await hub.call("studio_enqueue_task", {
           title: fields.title,
           prompt: fields.prompt,
           requestedBy: actor.displayName,
           requestedByDiscordId: actor.discordUserId || undefined,
           requestedProvider,
-          discordChannelId: channelId || undefined,
+          discordChannelId: (channels.tasks ?? channelId) || undefined,
         });
+        const routed = await postTaskWithThread(task, channelId, hub, env, send);
+        if (routed.posted) {
+          const dest = routed.threadId ? `<#${routed.threadId}>` : `<#${routed.channelId}>`;
+          const who = task.assignedStudioId ? ` → assigned to \`${task.assignedStudioId}\` (${labelProvider(task.assignedProvider)})` : " (queued)";
+          return Response.json(ephemeral(`✅ Created **${task.taskId}: ${task.title}**${who}\nOpen thread: ${dest}`));
+        }
         return Response.json({ type: 4, data: renderTaskCardPayload(task, `📥 **New studio task created (${task.taskId})**`) });
       } catch (err) {
         return Response.json(ephemeral(`⚠️ Could not create task: ${err.message}`));
@@ -702,6 +992,54 @@ export async function handleDiscordInteraction(request, hub, env, send) {
         return Response.json({ type: 4, data: renderTaskCardPayload(task, `💬 **${actor.displayName} replied to ${task.taskId}**`) });
       } catch (err) {
         return Response.json(ephemeral(`⚠️ Could not post reply: ${err.message}`));
+      }
+    }
+
+    if (customId.startsWith("modal:revise_asset:")) {
+      const assetId = customId.slice("modal:revise_asset:".length);
+      const notes = String(fields.notes ?? "").trim();
+      try {
+        const asset = await hub.reviewAsset(assetId, {
+          status: "changes_requested",
+          reviewedBy: actor.displayName,
+          notes,
+        });
+        if (asset.discordChannelId && asset.discordMessageId) {
+          await discordRest(
+            env,
+            send,
+            "PATCH",
+            `/channels/${asset.discordChannelId}/messages/${asset.discordMessageId}`,
+            renderAssetCardPayload(asset, { heading: `✏️ **Changes requested on ${asset.assetId} by ${actor.displayName}**` }),
+          );
+        }
+
+        // Route feedback either into an open linked task (ringing its doorbell) or spin up a fresh revision task!
+        const linkedTask = asset.taskId ? await hub.getTask(asset.taskId) : null;
+        if (linkedTask && !["completed", "failed", "cancelled"].includes(linkedTask.status)) {
+          await hub.call("studio_update_task", {
+            taskId: linkedTask.taskId,
+            author: actor.displayName,
+            text: `Asset revision requested on ${asset.assetId} (${asset.title}): ${notes}`,
+            fromHuman: true,
+          });
+          const dest = linkedTask.discordThreadId ? `<#${linkedTask.discordThreadId}>` : `**${linkedTask.taskId}**`;
+          return Response.json(ephemeral(`✏️ Sent your revision notes to ${dest} and rang the studio doorbell!`));
+        }
+
+        const channels = await hub.getChannels();
+        const { task } = await hub.call("studio_enqueue_task", {
+          title: truncate(`Revise ${asset.assetId}: ${asset.title}`, 120),
+          prompt: `Human requested changes on asset ${asset.assetId} (${asset.title})${asset.repoPath ? ` [${asset.repoPath}]` : ""}:\n\n${notes}\n\nAfter updating the asset, publish a new preview screenshot via scripts/post-asset-preview.mjs or studio_post_asset_preview.`,
+          requestedBy: actor.displayName,
+          requestedByDiscordId: actor.discordUserId || undefined,
+          discordChannelId: (channels.tasks ?? channelId) || undefined,
+        });
+        const routed = await postTaskWithThread(task, channelId, hub, env, send);
+        const dest = routed.threadId ? `<#${routed.threadId}>` : (routed.channelId ? `<#${routed.channelId}>` : `**${task.taskId}**`);
+        return Response.json(ephemeral(`✏️ Created revision task **${task.taskId}** and rang the studio doorbell! Follow along in ${dest}`));
+      } catch (err) {
+        return Response.json(ephemeral(`⚠️ Could not request revision: ${err.message}`));
       }
     }
   }

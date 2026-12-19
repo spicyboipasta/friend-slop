@@ -4,9 +4,12 @@ export const STUDIO_HEARTBEAT_TTL_MS = 10 * 60 * 1000;
 export const ASSIGNED_STALE_TTL_MS = 5 * 60 * 1000;
 const MAX_STUDIOS = 50;
 const MAX_TASKS = 200;
+const MAX_ASSETS = 200;
 const MAX_TASK_UPDATES = 30;
 
 const CHANNELS = ["general", "design", "architecture", "netcode", "assets", "reviews"];
+const ASSET_TYPES = ["3d_model", "concept_art", "texture", "screenshot", "ui", "audio"];
+const ASSET_STATUSES = ["pending", "approved", "changes_requested"];
 const TASK_STATUSES = ["queued", "assigned", "in_progress", "completed", "failed", "cancelled"];
 const TERMINAL_TASK_STATUSES = new Set(["completed", "failed", "cancelled"]);
 const PROVIDER_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -101,6 +104,14 @@ export const TOOLS = [
   tool("list_tasks", "List studio tasks filtered by status (or 'open'), assignedStudioId, and limit (default 25).", {
     status: choice("open", ...TASK_STATUSES), assignedStudioId: studioId, limit: number(100, 25),
   }),
+  tool("post_asset_preview", "Publish a visual game asset preview (3D model render, concept art, texture, UI, or Godot screenshot) to the Discord Asset Gallery with Approve / Request Changes buttons.", {
+    title: string(160), author: string(), assetType: choice(...ASSET_TYPES),
+    description: string(1500), repoPath: path, taskId,
+    imageUrl: string(1000),
+  }, ["title", "author", "assetType"]),
+  tool("list_assets", "List published visual game assets and their review status (pending, approved, changes_requested).", {
+    status: choice(...ASSET_STATUSES), assetType: choice(...ASSET_TYPES), taskId, limit: number(100, 25),
+  }),
 ];
 
 export class HubError extends Error {
@@ -171,6 +182,17 @@ export function normalizeProvider(raw) {
   const clean = String(raw ?? "").trim().toLowerCase();
   if (!PROVIDER_KEY_RE.test(clean)) throw new HubError("Invalid provider name: " + raw);
   return clean;
+}
+
+export function validateHttpsImageUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw ?? "").trim());
+  } catch {
+    throw new HubError("Invalid imageUrl");
+  }
+  if (parsed.protocol !== "https:") throw new HubError("imageUrl must use https://");
+  return parsed.href;
 }
 
 export function validateDoorbellUrl(raw) {
@@ -589,6 +611,7 @@ async function enqueueTask(tx, args, now) {
     assignedProvider: null,
     discordChannelId: args.discordChannelId ?? null,
     discordMessageId: args.discordMessageId ?? null,
+    discordThreadId: args.discordThreadId ?? null,
     updates: [],
     updateSeq: 0,
     resultSummary: null,
@@ -737,6 +760,44 @@ async function updateTask(tx, args, now) {
   return { task, update: entry, studioChanged: true, wakeups };
 }
 
+async function createAsset(tx, args, now) {
+  const timestamp = new Date(now).toISOString();
+  const seq = ((await tx.get("asset_seq")) ?? 0) + 1;
+  await tx.put("asset_seq", seq);
+  const assetId = "A-" + seq;
+  const asset = {
+    assetId,
+    title: args.title.trim(),
+    author: args.author.trim(),
+    assetType: args.assetType,
+    description: args.description ? args.description.trim() : "",
+    repoPath: args.repoPath ? projectPath(args.repoPath) : null,
+    taskId: args.taskId ? args.taskId.trim() : null,
+    imageUrl: args.imageUrl ? validateHttpsImageUrl(args.imageUrl) : null,
+    status: "pending",
+    reviewedBy: null,
+    reviewNotes: "",
+    discordChannelId: null,
+    discordMessageId: null,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    completedAt: null,
+  };
+  await save(tx, "asset:", assetId, asset, false, MAX_ASSETS);
+  return { asset, studioChanged: true };
+}
+
+async function listAssets(tx, args) {
+  const all = await list(tx, "asset:");
+  const filtered = all.filter(item =>
+    (!args.status || item.status === args.status)
+    && (!args.assetType || item.assetType === args.assetType)
+    && (!args.taskId || item.taskId === args.taskId),
+  );
+  filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return { assets: filtered.slice(0, args.limit ?? 25) };
+}
+
 async function listTasks(tx, args, now) {
   const { tasks } = await reconcileAndRoute(tx, now);
   const filtered = tasks.filter(item => {
@@ -845,6 +906,8 @@ async function execute(tx, name, args, now) {
     case "studio_claim_next_task": return claimNextTask(tx, args, now);
     case "studio_update_task": return updateTask(tx, args, now);
     case "studio_list_tasks": return listTasks(tx, args, now);
+    case "studio_post_asset_preview": return createAsset(tx, args, now);
+    case "studio_list_assets": return listAssets(tx, args);
   }
 }
 
@@ -869,7 +932,7 @@ export class StudioHub {
     if (wakeups.length > 0) {
       await this.ringDoorbells(wakeups);
     }
-    if (this.onCommit && studioChanged) {
+    if (this.onCommit && (studioChanged || (result.message && !result.message.toAgentId))) {
       await this.onCommit({ name, args, result, hub: this });
     }
     return result;
@@ -913,7 +976,11 @@ export class StudioHub {
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
         .slice(0, 8);
       const panel = (await tx.get("discord:panel")) ?? null;
-      return { ...overview, openTasks, panel };
+      const channels = (await tx.get("discord:channels")) ?? {};
+      const recentAssets = (await list(tx, "asset:"))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, 5);
+      return { ...overview, openTasks, recentAssets, panel, channels };
     });
   }
 
@@ -923,6 +990,83 @@ export class StudioHub {
       await tx.put("discord:panel", panel);
       return panel;
     });
+  }
+
+  async getChannels() {
+    return this.storage.transaction(async tx => (await tx.get("discord:channels")) ?? {});
+  }
+
+  async setChannel(role, channelId) {
+    return this.storage.transaction(async tx => {
+      const current = (await tx.get("discord:channels")) ?? {};
+      if (role === "clear") {
+        await tx.put("discord:channels", {});
+        return {};
+      }
+      const next = { ...current, [role]: channelId };
+      await tx.put("discord:channels", next);
+      return next;
+    });
+  }
+
+  async attachTaskDiscordRefs(taskId, refs) {
+    return this.storage.transaction(async tx => {
+      const key = "task:" + taskId;
+      const task = await tx.get(key);
+      if (!task) return null;
+      const updated = {
+        ...task,
+        discordChannelId: refs.discordChannelId ?? task.discordChannelId,
+        discordMessageId: refs.discordMessageId ?? task.discordMessageId,
+        discordThreadId: refs.discordThreadId ?? task.discordThreadId,
+      };
+      await tx.put(key, updated);
+      return updated;
+    });
+  }
+
+  async attachAssetDiscordRefs(assetId, refs) {
+    return this.storage.transaction(async tx => {
+      const key = "asset:" + assetId;
+      const asset = await tx.get(key);
+      if (!asset) return null;
+      const updated = {
+        ...asset,
+        discordChannelId: refs.discordChannelId ?? asset.discordChannelId,
+        discordMessageId: refs.discordMessageId ?? asset.discordMessageId,
+        imageUrl: refs.imageUrl ?? asset.imageUrl,
+      };
+      await tx.put(key, updated);
+      return updated;
+    });
+  }
+
+  async reviewAsset(assetId, { status, reviewedBy, notes = "" }) {
+    const now = this.now();
+    const timestamp = new Date(now).toISOString();
+    return this.storage.transaction(async tx => {
+      const key = "asset:" + assetId;
+      const asset = await tx.get(key);
+      if (!asset) throw new HubError("Unknown asset", 404);
+      const updated = {
+        ...asset,
+        status,
+        reviewedBy,
+        reviewNotes: notes.trim(),
+        updatedAt: timestamp,
+        completedAt: status === "approved" ? timestamp : null,
+      };
+      await tx.put(key, updated);
+      return updated;
+    });
+  }
+
+  async getTask(taskId) {
+    return this.storage.transaction(tx => tx.get("task:" + taskId));
+  }
+
+  async getAsset(assetId) {
+    return this.storage.transaction(tx => tx.get("asset:" + assetId));
   }
 
   async findStudioByDiscordUser(discordUserId, fallbackName) {

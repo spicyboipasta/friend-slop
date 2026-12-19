@@ -1,10 +1,16 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { handleDiscordInteraction, syncDiscordAfterCommit } from "./discord-bot.js";
+import { handleDiscordInteraction, publishAssetPreview, syncDiscordAfterCommit } from "./discord-bot.js";
 import { HubError, StudioHub } from "./hub-core.js";
 import { handleMcp, json, PROTOCOL, readJson, SERVER } from "./mcp-handler.js";
 
 const digest = value => createHash("sha256").update(value).digest();
 const loopback = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Map([
+  ["image/png", "png"],
+  ["image/jpeg", "jpg"],
+  ["image/webp", "webp"],
+]);
 
 function authorized(request, env, url) {
   const secret = env.STUDIO_API_TOKEN;
@@ -31,7 +37,7 @@ function agentCard(origin) {
       { id: "messaging", name: "Studio chat", description: "Presence, channels and direct messages", tags: ["agents", "chat"] },
       { id: "locks", name: "File leases", description: "Coordinate Godot scene edits", tags: ["godot"] },
       { id: "reviews", name: "Review", description: "Negotiate contracts and request peer review", tags: ["contracts", "reviews"] },
-      { id: "dispatch", name: "Fair task dispatch", description: "Two-way Discord control panel, provider toggles, and fair multi-studio task routing", tags: ["discord", "tasks"] },
+      { id: "dispatch", name: "Fair task dispatch", description: "Two-way Discord control panel, provider toggles, auto-threads, and visual asset gallery", tags: ["discord", "tasks", "assets"] },
     ],
   };
 }
@@ -75,7 +81,65 @@ const routes = new Map([
   ["/api/v1/locks", { GET: "studio_list_locks", POST: "studio_claim_lock", DELETE: "studio_release_lock" }],
   ["/api/v1/studios", { GET: "studio_list_studios", POST: "studio_register_studio", PATCH: "studio_set_studio_controls", DELETE: "studio_remove_studio" }],
   ["/api/v1/tasks", { GET: "studio_list_tasks", POST: "studio_enqueue_task", PATCH: "studio_update_task" }],
+  ["/api/v1/assets", { GET: "studio_list_assets", POST: "studio_post_asset_preview" }],
 ]);
+
+async function handleAssetUpload(request, hub, env) {
+  if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, { Allow: "POST" });
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().startsWith("multipart/form-data")) {
+    return json({ error: "Expected multipart/form-data" }, 415);
+  }
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return json({ error: "Invalid multipart body" }, 400);
+  }
+  const file = form.get("file");
+  if (!file || typeof file.arrayBuffer !== "function") {
+    return json({ error: "Missing file field" }, 400);
+  }
+  const mime = (file.type || "").split(";")[0].trim().toLowerCase();
+  const ext = ALLOWED_IMAGE_TYPES.get(mime);
+  if (!ext) {
+    return json({ error: "Unsupported image type (use image/png, image/jpeg, or image/webp)" }, 415);
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_UPLOAD_BYTES) {
+    return json({ error: "Image must be between 1 byte and 4 MiB" }, 413);
+  }
+
+  const args = {
+    title: String(form.get("title") ?? ""),
+    author: String(form.get("author") ?? ""),
+    assetType: String(form.get("assetType") ?? "screenshot"),
+  };
+  for (const field of ["description", "repoPath", "taskId"]) {
+    const raw = form.get(field);
+    if (typeof raw === "string" && raw.trim()) args[field] = raw.trim();
+  }
+
+  let created;
+  try {
+    hub._suppressAssetAutoPublish = true;
+    created = await hub.call("studio_post_asset_preview", args);
+  } catch (err) {
+    if (err instanceof HubError) return json(err.data, err.status);
+    throw err;
+  } finally {
+    hub._suppressAssetAutoPublish = false;
+  }
+
+  const filename = `${created.asset.assetId.toLowerCase()}-preview.${ext}`;
+  const discord = await publishAssetPreview(created.asset, hub, env, hub.fetch, {
+    filename,
+    contentType: mime,
+    bytes,
+  });
+  const latest = (await hub.getAsset(created.asset.assetId)) ?? created.asset;
+  return json({ asset: latest, discord });
+}
 
 export class StudioHubDO {
   constructor(state, env) {
@@ -92,6 +156,14 @@ export class StudioHubDO {
       return handleDiscordInteraction(request, this.hub, this.env, this.hub.fetch);
     }
     if (url.pathname === "/mcp") return handleMcp(request, this.hub);
+    if (url.pathname === "/api/v1/assets/upload") {
+      try {
+        return await handleAssetUpload(request, this.hub, this.env);
+      } catch (err) {
+        console.error("asset_upload_internal_error", err?.name ?? "Error");
+        return json({ error: "Internal error" }, 500);
+      }
+    }
     const route = routes.get(url.pathname);
     if (!route) return json({ error: "Not found" }, 404);
     if (!Object.hasOwn(route, request.method)) {
