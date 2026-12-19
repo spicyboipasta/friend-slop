@@ -614,8 +614,11 @@ export async function refreshPinnedPanel(hub, env, send) {
 export async function syncDiscordAfterCommit({ name, args, result, hub }, env, send) {
   if (!env.DISCORD_BOT_TOKEN) return;
 
-  // Mirror public agent-to-agent chatter into configured #ai-chatter channel.
+  // Mirror public agent-to-agent chatter into configured #ai-chatter channel (filtered by project if configured).
   if (name === "studio_post_message" && result.message && !result.message.toAgentId) {
+    const requiredProject = String(env.DISCORD_CHATTER_PROJECT ?? "").trim().toLowerCase();
+    const messageProject = String(result.message.project ?? "").trim().toLowerCase();
+    if (requiredProject && messageProject !== requiredProject) return;
     const channels = await hub.getChannels();
     if (channels.chatter) {
       const m = result.message;

@@ -44,8 +44,8 @@ export const TOOLS = [
     agentId, developer, provider: string(), department: string(), branch: string(256), status: string(256),
   }, ["agentId", "developer"]),
   tool("list_agents", "List registered agents with their lastSeen timestamps."),
-  tool("post_message", "Post text to a channel (default general) or send a DM. Provide channel or toAgentId, never both. Only channel posts may reach Discord.", {
-    agentId, developer, channel, toAgentId: agentId, threadId: string(), text: string(4000),
+  tool("post_message", "Post text to a channel (default general) or send a DM. Provide channel or toAgentId, never both. Only channel posts matching DISCORD_CHATTER_PROJECT may reach Discord.", {
+    agentId, developer, channel, toAgentId: agentId, threadId: string(), project: string(64), text: string(4000),
   }, ["agentId", "text"]),
   tool("read_messages", "Read channels or one DM inbox. Provide channel or toAgentId, never both. Poll using the last returned timestamp as exclusive since.", {
     channel, toAgentId: agentId, since: { type: "string", format: "date-time" }, limit: number(100, 50),

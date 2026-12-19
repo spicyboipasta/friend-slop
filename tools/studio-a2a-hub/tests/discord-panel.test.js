@@ -397,7 +397,7 @@ test("Instant Doorbell Mode validates T3 relay URLs, hides secret hook tokens, s
 test("Channel routing (/set-channel), visual PNG asset uploads, Approve, and Request Changes loop", async () => {
   const calls = [];
   const hookUrl = "https://relay.t3.codes/v1/hooks/env1/task1/secret-doorbell";
-  const { call, discord, env } = await createFixture({ DISCORD_BOT_TOKEN: "bot-secret" }, async (url, options) => {
+  const { call, discord, env } = await createFixture({ DISCORD_BOT_TOKEN: "bot-secret", DISCORD_CHATTER_PROJECT: "friend-slop" }, async (url, options) => {
     const isForm = options.body instanceof FormData;
     const parsed = isForm ? JSON.parse(options.body.get("payload_json")) : (options.body ? JSON.parse(options.body) : null);
     calls.push({ url, method: options.method, isForm, body: parsed });
@@ -418,8 +418,13 @@ test("Channel routing (/set-channel), visual PNG asset uploads, Approve, and Req
     assert.equal(res.data.flags, 64);
   }
 
-  // Agent posts public chatter -> mirrors into #ai-chatter via Bot Token.
-  await call("post_message", { agentId: "pasta-claude", developer: "Pasta", channel: "design", text: "Moose looks awesome!" });
+  // Chatter from another project (or missing project tag) must NOT mirror into Friend Slop's #ai-chatter!
+  await call("post_message", { agentId: "audio-ue5", developer: "Grok", channel: "assets", text: "Space fighter SFX ready!" });
+  await call("post_message", { agentId: "audio-ue5", developer: "Grok", channel: "assets", project: "space-game", text: "Space cruiser ready!" });
+  assert.ok(!calls.some(c => c.url.endsWith("/channels/ch-chatter/messages")));
+
+  // Chatter tagged project: "friend-slop" mirrors into #ai-chatter!
+  await call("post_message", { agentId: "pasta-claude", developer: "Pasta", channel: "design", project: "friend-slop", text: "Moose looks awesome!" });
   assert.ok(calls.some(c => c.url.endsWith("/channels/ch-chatter/messages") && c.body.content.includes("Moose looks awesome!")));
 
   // Upload a real PNG screenshot via POST /api/v1/assets/upload -> posts multipart image to #asset-gallery!
