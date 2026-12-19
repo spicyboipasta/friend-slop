@@ -524,6 +524,14 @@ test("Interactive Asset Viewer serves signed 3D (.glb), audio (.wav), drawable c
         attachments: [{ url: "https://cdn.discordapp.com/attachments/1/2/moose.glb", content_type: "model/gltf-binary" }],
       }), { status: 200 });
     }
+    if (isForm && parsed?.embeds?.[0]?.title?.startsWith("Markup for")) {
+      // Simulate real Discord behavior where attachment:// in embed moves URL into embeds[0].image.url and leaves attachments empty!
+      return new Response(JSON.stringify({
+        id: "msg-markup-1",
+        attachments: [],
+        embeds: [{ image: { url: "https://cdn.discordapp.com/attachments/1/2/a-2-markup.png" } }],
+      }), { status: 200 });
+    }
     return new Response(JSON.stringify({
       id: "msg-v-1",
       attachments: [{ url: "https://cdn.discordapp.com/attachments/1/2/moose.glb", filename: "a-1.glb", content_type: "model/gltf-binary" }],
@@ -581,6 +589,9 @@ test("Interactive Asset Viewer serves signed 3D (.glb), audio (.wav), drawable c
   assert.equal(markupRes.status, 200);
   const markupData = await markupRes.json();
   assert.equal(markupData.taskId, "T-1");
+  assert.equal(markupData.markupUrl, "https://cdn.discordapp.com/attachments/1/2/a-2-markup.png");
+  const revisionTask = (await call("list_tasks", { status: "open" })).tasks.find(t => t.taskId === "T-1");
+  assert.match(revisionTask.prompt, /https:\/\/cdn\.discordapp\.com\/attachments\/1\/2\/a-2-markup\.png/);
   assert.ok(calls.some(c => c.url === hookUrl && c.body.event === "task_assigned"));
   assert.ok(calls.some(c => c.isForm && c.body?.content?.includes("Redline sketch markup on A-2")));
 

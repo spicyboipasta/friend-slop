@@ -723,7 +723,9 @@ export async function applyAssetRevision(assetId, { reviewer, notes, markupUploa
         image: { url: "attachment://" + markupUpload.filename },
       }],
     }, markupUpload);
-    markupUrl = postedMarkup.data?.attachments?.[0]?.url ?? null;
+    markupUrl = postedMarkup.data?.attachments?.[0]?.url
+      ?? postedMarkup.data?.embeds?.[0]?.image?.url
+      ?? null;
   }
 
   const sketchNote = markupUrl ? `\nAnnotated redline sketch image: ${markupUrl}` : "";

@@ -255,9 +255,13 @@ async function streamAssetMedia(asset, variant, hub, env) {
         const msg = await msgRes.json();
         const atts = msg?.attachments ?? [];
         const picked = variant === "preview" ? (atts[1] ?? atts[0]) : atts[0];
+        const embedImgUrl = msg?.embeds?.[0]?.image?.url ?? null;
         if (picked?.url) {
           targetUrl = picked.url;
           if (picked.content_type) fallbackMime = picked.content_type;
+        } else if (embedImgUrl) {
+          targetUrl = embedImgUrl;
+          fallbackMime = "image/png";
         }
       }
     } catch {}
